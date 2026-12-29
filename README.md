@@ -132,3 +132,7 @@ Each suite compares every value with what Derby itself returns.
 - **Install:** `agent/tests/install_test.sh`.
 
 Not tested: Windows, macOS and ARM; the systemd service on a live system (its unit file passes `systemd-analyze verify`); ClickHouse over HTTPS; databases larger than 1 million rows; PeerDB's Derby form in a browser (it type-checks, lints and builds).
+
+## Licence
+
+[MIT](LICENSE), except `peerdb/derby-source.patch`. That file modifies PeerDB, so it is under PeerDB's licence, AGPL-3.0. The libraries inside the files in `dist/` keep their own licences.

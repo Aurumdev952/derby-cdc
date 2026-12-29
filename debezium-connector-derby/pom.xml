@@ -5,6 +5,7 @@
   <artifactId>debezium-connector-derby</artifactId>
   <version>0.1.0</version>
   <description>Debezium source connector for Apache Derby, reading from the derbycdc agent</description>
+  <licenses><license><name>MIT</name><url>https://opensource.org/license/mit</url></license></licenses>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
