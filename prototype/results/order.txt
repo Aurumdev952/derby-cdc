@@ -1,0 +1,4 @@
+READ_COMMITTED   poll with an older txn open -> ERROR 40XL1 A lock could not be obtained within the time requested
+READ_UNCOMMITTED poll with an older txn open -> 1:T1 open 2:T2 committed 
+TRUNCATE -> XCL49 TRUNCATE TABLE is not permitted on 'T' because it has an enabled DELETE trigger (TD).
+stress: change rows=318693 delivered by naive cursor=318622 LOST=71 reader lock timeouts=0

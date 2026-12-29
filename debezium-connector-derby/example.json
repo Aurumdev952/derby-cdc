@@ -1,0 +1,12 @@
+{
+  "name": "derby-orders",
+  "config": {
+    "connector.class": "io.debezium.connector.derby.DerbyConnector",
+    "topic.prefix": "orders",
+    "derby.agent.url": "http://derby-host:7432",
+    "derby.agent.token": "the token from the agent's config",
+    "table.include.list": "APP\\..*",
+    "snapshot.mode": "initial",
+    "heartbeat.interval.ms": "10000"
+  }
+}

@@ -1,0 +1,53 @@
+== inplace
+  cdc alive
+MATCH APP.T derby=2250 pg=2250 differing=0 (compared 460 KiB)
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)
+== compress
+  cdc HALTED: Exception in thread "main" java.lang.IllegalStateException: DDL on tracked table 7fa040ff-01a2-bee3-6f49-00001e098158 via SYS.SYSCONGLOMERATES at 3:852064: re-snapshot required
+== truncate
+  cdc HALTED: Exception in thread "main" java.lang.IllegalStateException: DDL on tracked table 7fa040ff-01a2-bee3-6e4d-00001e0968f8 via SYS.SYSCONGLOMERATES at 3:2632: re-snapshot required
+== addcolumn
+  cdc HALTED: Exception in thread "main" java.lang.IllegalStateException: DDL rewrote the row format of tracked container 1168 at 3:324: re-snapshot required
+== createindex
+  cdc alive
+MATCH APP.T derby=2500 pg=2500 differing=0 (compared 504 KiB)
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)
+== bulk
+  cdc alive
+MATCH APP.T derby=2500 pg=2500 differing=0 (compared 504 KiB)
+MATCH APP.E derby=501 pg=501 differing=0 (compared 2 KiB)
+== import
+  cdc alive
+MATCH APP.T derby=5500 pg=5500 differing=0 (compared 557 KiB)
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)
+== crash
+  cdc alive
+MATCH APP.T derby=2500 pg=2500 differing=0 (compared 504 KiB)
+MATCH APP.E derby=4 pg=4 differing=0 (compared 0 KiB)
+== crashlive
+  cdc alive
+MATCH APP.T derby=2500 pg=2500 differing=0 (compared 504 KiB)
+MATCH APP.E derby=4 pg=4 differing=0 (compared 0 KiB)
+== prune
+  log files 6, deleted 4 already consumed
+  cdc alive
+MATCH APP.T derby=34450 pg=34450 differing=0 (compared 7204 KiB)
+MATCH APP.E derby=4 pg=4 differing=0 (compared 0 KiB)
+== lostlog
+  cdc HALTED: Exception in thread "main" java.nio.file.NoSuchFileException: /work/log3.dat
+== lostlive
+  cdc HALTED: Exception in thread "main" java.lang.IllegalStateException: log4.dat is gone but later log files exist: changes were lost, re-snapshot required
+== inflight
+  cdc alive
+MATCH APP.T derby=2500 pg=2500 differing=0 (compared 504 KiB)
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)
+== inflightlong
+  cdc alive
+MATCH APP.T derby=2999 pg=2999 differing=0 (compared 598 KiB)
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)
+== sab-inflight
+  cdc alive
+DIFF  APP.T derby=2500 pg=2501 differing=26 (compared 504 KiB)
+   derby <absent>
+   pg    4999|4999|vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv|
+MATCH APP.E derby=3 pg=3 differing=0 (compared 0 KiB)

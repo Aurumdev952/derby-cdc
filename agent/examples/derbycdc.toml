@@ -1,0 +1,43 @@
+# Every option. Only [derby] path and state_dir are required, plus a [server] or a [[sink]].
+# ${NAME} is replaced from the environment, so secrets can stay out of this file.
+
+[derby]
+path = "/var/lib/myapp/derbydb"            # the directory that contains service.properties
+state_dir = "/var/lib/myapp/.derbycdc"     # same filesystem as path, so that Derby's logs can be hard-linked
+tables = ["*"]                             # SCHEMA.TABLE patterns
+exclude = []
+cache_mb = 64
+max_transaction_memory_mb = 64             # larger open transactions are read again from the log at commit
+max_journal_mb = 4096                      # a consumer further behind than this is dropped and must copy again
+prune_archived_logs = false                # true: delete Derby's archived logs once Derby and the agent are done with them
+
+[server]                                   # for the Debezium connector, PeerDB and plain HTTP clients
+listen = "127.0.0.1:7432"
+token = "${DERBYCDC_TOKEN}"                # required when listening on other than loopback
+
+[[sink]]
+type = "postgres"
+url = "postgres://user:${PGPASSWORD}@pg:5432/warehouse?sslmode=require"
+# ca_file = "/etc/ssl/my-ca.pem"         # when the server's certificate comes from a private authority
+schema = "public"
+tables = ["APP.*"]
+replace_existing = false                   # true: empty and take over tables this agent did not create
+
+[[sink]]
+type = "clickhouse"
+url = "http://clickhouse:8123"
+database = "derby"
+user = "default"
+password = "${CLICKHOUSE_PASSWORD}"
+
+[[sink]]
+type = "kafka"                             # Debezium-shaped JSON without Kafka Connect; plaintext brokers only
+brokers = ["kafka:9092"]
+topic_prefix = "derby"                     # topics are derby.APP.ORDERS
+partitions = 1
+replication = 3
+max_message_bytes = 1000000                # raise together with the topics' max.message.bytes for large LOBs
+truncate_oversized = false
+
+# [[sink]]
+# type = "stdout"

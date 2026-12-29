@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.derbycdc</groupId>
+  <artifactId>debezium-connector-derby</artifactId>
+  <version>0.1.0</version>
+  <description>Debezium source connector for Apache Derby, reading from the derbycdc agent</description>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <version.debezium>3.8.0.Final</version.debezium>
+    <version.kafka>4.1.0</version.kafka>
+  </properties>
+  <dependencies>
+    <dependency><groupId>io.debezium</groupId><artifactId>debezium-connector-common</artifactId><version>${version.debezium}</version></dependency>
+    <dependency><groupId>org.apache.kafka</groupId><artifactId>connect-api</artifactId><version>${version.kafka}</version><scope>provided</scope></dependency>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>1.7.36</version><scope>provided</scope></dependency>
+  </dependencies>
+  <build>
+    <resources><resource><directory>src/main/resources</directory><filtering>true</filtering></resource></resources>
+    <plugins>
+      <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+      <plugin>
+        <artifactId>maven-assembly-plugin</artifactId><version>3.7.1</version>
+        <configuration><descriptors><descriptor>src/main/assembly/plugin.xml</descriptor></descriptors><tarLongFileMode>posix</tarLongFileMode></configuration>
+        <executions><execution><phase>package</phase><goals><goal>single</goal></goals></execution></executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

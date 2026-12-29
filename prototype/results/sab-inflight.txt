@@ -1,0 +1,83 @@
+READY
+java.sql.SQLTransactionRollbackException: A lock could not be obtained within the time requested
+	at org.apache.derby.impl.jdbc.SQLExceptionFactory.getSQLException(SQLExceptionFactory.java:100)
+	at org.apache.derby.impl.jdbc.Util.generateCsSQLException(Util.java:230)
+	at org.apache.derby.impl.jdbc.TransactionResourceImpl.wrapInSQLException(TransactionResourceImpl.java:431)
+	at org.apache.derby.impl.jdbc.TransactionResourceImpl.handleException(TransactionResourceImpl.java:360)
+	at org.apache.derby.impl.jdbc.EmbedConnection.handleException(EmbedConnection.java:2400)
+	at org.apache.derby.impl.jdbc.ConnectionChild.handleException(ConnectionChild.java:86)
+	at org.apache.derby.impl.jdbc.EmbedStatement.executeStatement(EmbedStatement.java:1436)
+	at org.apache.derby.impl.jdbc.EmbedStatement.execute(EmbedStatement.java:710)
+	at org.apache.derby.impl.jdbc.EmbedStatement.execute(EmbedStatement.java:637)
+	at cdc.App.work(App.java:40)
+	at cdc.App.lambda$main$0(App.java:17)
+	at java.base/java.lang.Thread.run(Thread.java:840)
+Caused by: ERROR 40XL1: A lock could not be obtained within the time requested
+	at org.apache.derby.shared.common.error.StandardException.newException(StandardException.java:299)
+	at org.apache.derby.shared.common.error.StandardException.newException(StandardException.java:294)
+	at org.apache.derby.impl.services.locks.ConcurrentLockSet.lockObject(ConcurrentLockSet.java:637)
+	at org.apache.derby.impl.services.locks.AbstractPool.lockObject(AbstractPool.java:120)
+	at org.apache.derby.impl.services.locks.ConcurrentPool.lockObject(ConcurrentPool.java:28)
+	at org.apache.derby.impl.store.access.PropertyConglomerate.lockProperties(PropertyConglomerate.java:770)
+	at org.apache.derby.impl.store.access.PropertyConglomerate.setProperty(PropertyConglomerate.java:508)
+	at org.apache.derby.impl.store.access.RAMTransaction.setProperty(RAMTransaction.java:1774)
+	at org.apache.derby.catalog.SystemProcedures.setDatabaseProperty(SystemProcedures.java:740)
+	at org.apache.derby.catalog.SystemProcedures.SYSCS_SET_DATABASE_PROPERTY(SystemProcedures.java:720)
+	at org.apache.derby.exe.acdc7347cax01a2xbee2x061ax00001e096ef00.g0(Unknown Source)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:77)
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:43)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:569)
+	at org.apache.derby.impl.services.reflect.ReflectMethod.invoke(ReflectMethod.java:46)
+	at org.apache.derby.impl.sql.execute.CallStatementResultSet.open(CallStatementResultSet.java:75)
+	at org.apache.derby.impl.sql.GenericPreparedStatement.executeStmt(GenericPreparedStatement.java:470)
+	at org.apache.derby.impl.sql.GenericPreparedStatement.execute(GenericPreparedStatement.java:349)
+	at org.apache.derby.impl.jdbc.EmbedStatement.executeStatement(EmbedStatement.java:1344)
+	... 5 more
+java.sql.SQLTransactionRollbackException: A lock could not be obtained within the time requested
+	at org.apache.derby.impl.jdbc.SQLExceptionFactory.getSQLException(SQLExceptionFactory.java:100)
+	at org.apache.derby.impl.jdbc.Util.generateCsSQLException(Util.java:230)
+	at org.apache.derby.impl.jdbc.TransactionResourceImpl.wrapInSQLException(TransactionResourceImpl.java:431)
+	at org.apache.derby.impl.jdbc.TransactionResourceImpl.handleException(TransactionResourceImpl.java:360)
+	at org.apache.derby.impl.jdbc.EmbedConnection.handleException(EmbedConnection.java:2400)
+	at org.apache.derby.impl.jdbc.ConnectionChild.handleException(ConnectionChild.java:86)
+	at org.apache.derby.impl.jdbc.EmbedStatement.executeStatement(EmbedStatement.java:1436)
+	at org.apache.derby.impl.jdbc.EmbedStatement.execute(EmbedStatement.java:710)
+	at org.apache.derby.impl.jdbc.EmbedStatement.execute(EmbedStatement.java:637)
+	at cdc.App.work(App.java:40)
+	at cdc.App.lambda$main$0(App.java:17)
+	at java.base/java.lang.Thread.run(Thread.java:840)
+Caused by: ERROR 40XL1: A lock could not be obtained within the time requested
+	at org.apache.derby.shared.common.error.StandardException.newException(StandardException.java:299)
+	at org.apache.derby.shared.common.error.StandardException.newException(StandardException.java:294)
+	at org.apache.derby.impl.services.locks.ConcurrentLockSet.lockObject(ConcurrentLockSet.java:637)
+	at org.apache.derby.impl.services.locks.AbstractPool.lockObject(AbstractPool.java:120)
+	at org.apache.derby.impl.services.locks.ConcurrentPool.lockObject(ConcurrentPool.java:28)
+	at org.apache.derby.impl.store.access.PropertyConglomerate.lockProperties(PropertyConglomerate.java:770)
+	at org.apache.derby.impl.store.access.PropertyConglomerate.setProperty(PropertyConglomerate.java:508)
+	at org.apache.derby.impl.store.access.RAMTransaction.setProperty(RAMTransaction.java:1774)
+	at org.apache.derby.catalog.SystemProcedures.setDatabaseProperty(SystemProcedures.java:740)
+	at org.apache.derby.catalog.SystemProcedures.SYSCS_SET_DATABASE_PROPERTY(SystemProcedures.java:720)
+	at org.apache.derby.exe.acdc7347cax01a2xbee2x061ax00001e096ef00.g0(Unknown Source)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:77)
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:43)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:569)
+	at org.apache.derby.impl.services.reflect.ReflectMethod.invoke(ReflectMethod.java:46)
+	at org.apache.derby.impl.sql.execute.CallStatementResultSet.open(CallStatementResultSet.java:75)
+	at org.apache.derby.impl.sql.GenericPreparedStatement.executeStmt(GenericPreparedStatement.java:470)
+	at org.apache.derby.impl.sql.GenericPreparedStatement.execute(GenericPreparedStatement.java:349)
+	at org.apache.derby.impl.jdbc.EmbedStatement.executeStatement(EmbedStatement.java:1344)
+	... 5 more
+DONE committed=339 rolledback=60 savepointRollbacks=216 errors=13 {23505=1, 40XL1=12}
+01:00:23 snapshot: 1034 rows at 5:201078 in 3812 ms
+01:00:23 streaming from 5:201078, skipping commits <= 5:201078, shadow records 1541
+01:00:27 streaming from 5:24, skipping commits <= 5:201078, shadow records 1541
+01:00:32 at 8:574209 txns=224 changes=785 pending=0
+distinct sum(balance) seen in pg:      23 200000 
+MATCH APP.ACCOUNTS derby=200 pg=200 differing=0 (compared 1 KiB)
+MATCH APP.DOCS derby=364 pg=364 differing=0 (compared 9069 KiB)
+MATCH APP.KV derby=576 pg=576 differing=0 (compared 9 KiB)
+VERIFY-OK
+./run-chaos.sh: line 1: 2924233 Killed                  java -Xmx1g -Dseed=$SEED -Dderby.stream.error.file=$RUN/app-derby.log -cp "$CP" cdc.App $PWD/$RUN/appdb $DP $SECS $THREADS < $RUN/in > $RUN/app.log 2>&1
+./run-chaos.sh: line 1: 2927398 Killed                  java -Xmx2g -Dsabotage=${SABOTAGE:-} -cp "$CP" cdc.Main $RUN/appdb "$DU" "$PG" $RUN/work $T $RUN/events.jsonl >> $RUN/cdc.log 2>&1

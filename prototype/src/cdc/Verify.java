@@ -1,0 +1,11 @@
+package cdc;
+import java.math.*; import java.sql.*; import java.util.*;
+/** Verify <derbyUrl> <pgUrl> <SCHEMA.T,...>: compares every row and column through independent JDBC reads. */
+public final class Verify { public static void main(String[] a) throws Exception { int bad=0;
+  try(Connection d=DriverManager.getConnection(a[0]); Connection p=DriverManager.getConnection(a[1])){ for(String t:a[2].split(",")){ Map<String,String> x=rows(d,t,true), y=rows(p,"\""+t.substring(t.indexOf('.')+1).toLowerCase()+"\"",false); int diff=0; String ex="";
+      Set<String> k=new TreeSet<>(x.keySet()); k.addAll(y.keySet()); for(String i:k) if(!Objects.equals(x.get(i),y.get(i))){ diff++; if(ex.isEmpty()) ex="\n   derby "+cut(x.get(i))+"\n   pg    "+cut(y.get(i)); }
+      long bytes=x.values().stream().mapToLong(String::length).sum(); System.out.println((diff==0?"MATCH ":"DIFF  ")+t+" derby="+x.size()+" pg="+y.size()+" differing="+diff+" (compared "+bytes/1024+" KiB)"+ex); bad+=diff; } } System.exit(bad==0?0:1); }
+  static String cut(String s){ return s==null?"<absent>":s.length()>300?s.substring(0,300)+"...":s; }
+  static Map<String,String> rows(Connection c,String t,boolean derby) throws Exception { Map<String,String> m=new HashMap<>(); try(ResultSet r=c.createStatement().executeQuery("select * from "+t)){ ResultSetMetaData md=r.getMetaData(); int n=md.getColumnCount(); while(r.next()){ StringBuilder s=new StringBuilder(); for(int i=1;i<=n;i++){ int ty=md.getColumnType(i); Object v; 
+          if(ty==java.sql.Types.BLOB||ty==java.sql.Types.BINARY||ty==java.sql.Types.VARBINARY){ byte[] b=r.getBytes(i); v=b==null?null:HexFormat.of().formatHex(b); } else if(ty==java.sql.Types.DATE) v=r.getDate(i); else if(ty==java.sql.Types.TIME) v=r.getTime(i); else if(ty==java.sql.Types.TIMESTAMP) v=r.getTimestamp(i); else if(ty==java.sql.Types.REAL) v=r.getFloat(i); else if(ty==java.sql.Types.DOUBLE||ty==java.sql.Types.FLOAT) v=r.getDouble(i); else if(ty==java.sql.Types.BIT||ty==java.sql.Types.BOOLEAN) v=r.getBoolean(i); else v=r.getString(i); if(r.wasNull()) v=null; s.append(v).append('|'); }
+        String key=s.toString(); int cutAt=t.toLowerCase().contains("kv")?key.indexOf('|',key.indexOf('|')+1):key.indexOf('|'); m.put(key.substring(0,cutAt),key); } } return m; } }

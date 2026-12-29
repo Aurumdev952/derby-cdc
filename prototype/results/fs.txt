@@ -1,0 +1,4 @@
+master version handshake
+master offers log from 1:40450
+inserts ok in 3187 ms
+received chunks=22 bytes=653412 records=10808 heap/btree inserts=10053 commits=195 lastLsn=1:693829

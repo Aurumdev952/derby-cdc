@@ -1,0 +1,16 @@
+READY
+DONE committed=276 rolledback=47 savepointRollbacks=174 errors=54 {23505=2, 40XL1=52}
+01:03:49 snapshot: 1019 rows at 4:412083 in 1387 ms
+01:03:49 streaming from 4:24, skipping commits <= 4:412083, shadow records 1499
+01:03:51 streaming from 5:132678, skipping commits <= 5:261019, shadow records 1518
+01:03:54 streaming from 6:418166, skipping commits <= 6:508091, shadow records 1594
+01:03:57 streaming from 6:740845, skipping commits <= 6:893944, shadow records 1628
+01:04 streaming from 7:882744, skipping commits <= 8:1089, shadow records 1706
+01:04:09 at 9:9863 txns=54 changes=187 pending=0
+distinct sum(balance) seen in pg:      32 200000 
+MATCH APP.ACCOUNTS derby=200 pg=200 differing=0 (compared 1 KiB)
+MATCH APP.DOCS derby=372 pg=372 differing=0 (compared 9675 KiB)
+MATCH APP.KV derby=583 pg=583 differing=0 (compared 8 KiB)
+VERIFY-OK
+./run-chaos.sh: line 1: 2944856 Killed                  java -Xmx1g -Dseed=$SEED -Dderby.stream.error.file=$RUN/app-derby.log -cp "$CP" cdc.App $PWD/$RUN/appdb $DP $SECS $THREADS < $RUN/in > $RUN/app.log 2>&1
+./run-chaos.sh: line 1: 2948341 Killed                  java -Xmx2g -Dsabotage=${SABOTAGE:-} -cp "$CP" cdc.Main $RUN/appdb "$DU" "$PG" $RUN/work $T $RUN/events.jsonl >> $RUN/cdc.log 2>&1

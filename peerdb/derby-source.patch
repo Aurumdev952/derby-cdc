@@ -1,0 +1,1391 @@
+diff --git a/flow/cmd/peer_data.go b/flow/cmd/peer_data.go
+index d06730d..31dc873 100644
+--- a/flow/cmd/peer_data.go
++++ b/flow/cmd/peer_data.go
+@@ -123,9 +123,9 @@ func (h *FlowRequestHandler) ListPeers(
+ 	query := "SELECT name, type FROM peers"
+ 	if internal.PeerDBOnlyClickHouseAllowed() {
+ 		// only the sources offered in ClickHouse-only mode plus clickhouse itself
+-		query += fmt.Sprintf(" WHERE type IN (%d,%d,%d,%d,%d)",
++		query += fmt.Sprintf(" WHERE type IN (%d,%d,%d,%d,%d,%d)",
+ 			protos.DBType_POSTGRES, protos.DBType_MYSQL, protos.DBType_MONGO,
+-			protos.DBType_COCKROACHDB, protos.DBType_CLICKHOUSE)
++			protos.DBType_COCKROACHDB, protos.DBType_DERBY, protos.DBType_CLICKHOUSE)
+ 	}
+ 	rows, err := h.pool.Query(ctx, query)
+ 	if err != nil {
+@@ -146,11 +146,13 @@ func (h *FlowRequestHandler) ListPeers(
+ 			peer.Type == protos.DBType_MYSQL ||
+ 			peer.Type == protos.DBType_MONGO ||
+ 			peer.Type == protos.DBType_BIGQUERY ||
+-			peer.Type == protos.DBType_COCKROACHDB {
++			peer.Type == protos.DBType_COCKROACHDB ||
++			peer.Type == protos.DBType_DERBY {
+ 			sourceItems = append(sourceItems, peer)
+ 		}
+ 		if peer.Type != protos.DBType_MYSQL &&
+ 			peer.Type != protos.DBType_COCKROACHDB &&
++			peer.Type != protos.DBType_DERBY &&
+ 			peer.Type != protos.DBType_MONGO && (!internal.PeerDBOnlyClickHouseAllowed() || peer.Type == protos.DBType_CLICKHOUSE) {
+ 			destinationItems = append(destinationItems, peer)
+ 		}
+diff --git a/flow/connectors/core.go b/flow/connectors/core.go
+index b66ef64..6863d3e 100644
+--- a/flow/connectors/core.go
++++ b/flow/connectors/core.go
+@@ -13,6 +13,7 @@ import (
+ 	connbigquery "github.com/PeerDB-io/peerdb/flow/connectors/bigquery"
+ 	connclickhouse "github.com/PeerDB-io/peerdb/flow/connectors/clickhouse"
+ 	conncockroachdb "github.com/PeerDB-io/peerdb/flow/connectors/cockroachdb"
++	connderby "github.com/PeerDB-io/peerdb/flow/connectors/derby"
+ 	connelasticsearch "github.com/PeerDB-io/peerdb/flow/connectors/elasticsearch"
+ 	conneventhub "github.com/PeerDB-io/peerdb/flow/connectors/eventhub"
+ 	connkafka "github.com/PeerDB-io/peerdb/flow/connectors/kafka"
+@@ -590,6 +591,12 @@ func BuildPeerConfig(ctx context.Context, encKeyID string, encPeerOptions []byte
+ 			return nil, fmt.Errorf("failed to unmarshal CockroachDB config: %w", err)
+ 		}
+ 		peer.Config = &protos.Peer_CockroachdbConfig{CockroachdbConfig: &config}
++	case protos.DBType_DERBY:
++		var config protos.DerbyConfig
++		if err := proto.Unmarshal(peerOptions, &config); err != nil {
++			return nil, fmt.Errorf("failed to unmarshal Derby config: %w", err)
++		}
++		peer.Config = &protos.Peer_DerbyConfig{DerbyConfig: &config}
+ 	default:
+ 		return nil, fmt.Errorf("unsupported peer type: %s", dbType)
+ 	}
+@@ -634,6 +641,8 @@ func getConnector(ctx context.Context, env map[string]string, config *protos.Pee
+ 		return connelasticsearch.NewElasticsearchConnector(ctx, inner.ElasticsearchConfig)
+ 	case *protos.Peer_CockroachdbConfig:
+ 		return conncockroachdb.NewCockroachDBConnector(ctx, env, inner.CockroachdbConfig)
++	case *protos.Peer_DerbyConfig:
++		return connderby.NewDerbyConnector(ctx, inner.DerbyConfig, cdcDestinationType)
+ 	default:
+ 		return nil, errors.ErrUnsupported
+ 	}
+diff --git a/flow/connectors/derby/agent.go b/flow/connectors/derby/agent.go
+new file mode 100644
+index 0000000..82cc795
+--- /dev/null
++++ b/flow/connectors/derby/agent.go
+@@ -0,0 +1,205 @@
++package connderby
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/PeerDB-io/peerdb/flow/pkg/common"
++)
++
++// the agent sends an idle line about every second
++const streamStallTimeout = time.Minute
++
++var errPositionGone = errors.New("the derbycdc agent no longer has the changes after the last synced position, resync the mirror")
++
++type agentColumn struct {
++	Name      string `json:"name"`
++	Type      string `json:"type"`
++	Precision int16  `json:"precision"`
++	Scale     int16  `json:"scale"`
++	Nullable  bool   `json:"nullable"`
++}
++
++type agentTable struct {
++	Schema  string        `json:"schema"`
++	Name    string        `json:"name"`
++	Columns []agentColumn `json:"columns"`
++	Key     []int         `json:"key"`
++	ID      uint32        `json:"id"`
++}
++
++func (t *agentTable) identifier() string {
++	return t.Schema + "." + t.Name
++}
++
++func (t *agentTable) keyColumns() []string {
++	names := make([]string, len(t.Key))
++	for i, k := range t.Key {
++		names[i] = t.Columns[k].Name
++	}
++	return names
++}
++
++type agentStatus struct {
++	Consumers map[string]int64 `json:"consumers"`
++	Version   string           `json:"version"`
++	Journal   struct {
++		Start int64 `json:"start"`
++		End   int64 `json:"end"`
++	} `json:"journal"`
++}
++
++// agentLine is one line of the agent's change stream.
++type agentLine struct {
++	Table  *agentTable       `json:"table"`
++	Kind   string            `json:"k"`
++	Op     string            `json:"op"`
++	Error  string            `json:"error"`
++	Before []json.RawMessage `json:"b"`
++	After  []json.RawMessage `json:"a"`
++	Pos    int64             `json:"pos"`
++	Xid    uint64            `json:"xid"`
++	TsMs   int64             `json:"ts"`
++	T      uint32            `json:"t"`
++}
++
++type agentClient struct {
++	http  *http.Client
++	url   string
++	token string
++}
++
++func (a *agentClient) open(ctx context.Context, method string, path string, query url.Values) (io.ReadCloser, error) {
++	req, err := http.NewRequestWithContext(ctx, method, a.url+path+"?"+query.Encode(), nil)
++	if err != nil {
++		return nil, err
++	}
++	if a.token != "" {
++		req.Header.Set("Authorization", "Bearer "+a.token)
++	}
++	resp, err := a.http.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("failed to reach the derbycdc agent: %w", err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		defer resp.Body.Close()
++		if resp.StatusCode == http.StatusGone {
++			return nil, errPositionGone
++		}
++		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
++		return nil, fmt.Errorf("derbycdc agent answered %d: %s", resp.StatusCode, body)
++	}
++	return resp.Body, nil
++}
++
++func (a *agentClient) call(ctx context.Context, method string, path string, query url.Values, out any) error {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	body, err := a.open(ctx, method, path, query)
++	if err != nil {
++		return err
++	}
++	defer body.Close()
++	if out == nil {
++		_, err = io.Copy(io.Discard, body)
++		return err
++	}
++	return json.NewDecoder(body).Decode(out)
++}
++
++func (a *agentClient) status(ctx context.Context) (*agentStatus, error) {
++	var status agentStatus
++	return &status, a.call(ctx, http.MethodGet, "/v1/status", nil, &status)
++}
++
++func (a *agentClient) tables(ctx context.Context) (map[string]*agentTable, error) {
++	var list []*agentTable
++	if err := a.call(ctx, http.MethodGet, "/v1/tables", nil, &list); err != nil {
++		return nil, err
++	}
++	tables := make(map[string]*agentTable, len(list))
++	for _, table := range list {
++		tables[table.identifier()] = table
++	}
++	return tables, nil
++}
++
++// acknowledge lets the agent discard what precedes pos, and creates the consumer if it is new.
++func (a *agentClient) acknowledge(ctx context.Context, slot string, pos int64) error {
++	return a.call(ctx, http.MethodPost, "/v1/ack", url.Values{"slot": {slot}, "pos": {strconv.FormatInt(pos, 10)}}, nil)
++}
++
++func (a *agentClient) dropSlot(ctx context.Context, slot string) error {
++	return a.call(ctx, http.MethodDelete, "/v1/slot", url.Values{"slot": {slot}}, nil)
++}
++
++type agentStream struct {
++	body   io.ReadCloser
++	reader *bufio.Reader
++	cancel context.CancelFunc
++	stall  *time.Timer
++	bytes  int64
++}
++
++func (a *agentClient) stream(ctx context.Context, tables []string, query url.Values) (*agentStream, error) {
++	filterable := true
++	for _, table := range tables {
++		filterable = filterable && !strings.ContainsRune(table, ',')
++	}
++	if filterable {
++		query.Set("tables", strings.Join(tables, ","))
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	stall := time.AfterFunc(streamStallTimeout, cancel)
++	body, err := a.open(ctx, http.MethodGet, "/v1/stream", query)
++	if err != nil {
++		stall.Stop()
++		cancel()
++		return nil, err
++	}
++	return &agentStream{body: body, reader: bufio.NewReaderSize(body, 1<<18), cancel: cancel, stall: stall}, nil
++}
++
++func (s *agentStream) next() (*agentLine, error) {
++	s.stall.Reset(streamStallTimeout)
++	raw, err := s.reader.ReadBytes('\n')
++	if err != nil {
++		return nil, fmt.Errorf("lost the derbycdc agent: %w", err)
++	}
++	s.bytes += int64(len(raw))
++	var line agentLine
++	if err := json.Unmarshal(raw, &line); err != nil {
++		return nil, fmt.Errorf("unreadable line from the derbycdc agent: %w", err)
++	}
++	if line.Kind == "error" {
++		return nil, fmt.Errorf("derbycdc agent: %s", line.Error)
++	}
++	return &line, nil
++}
++
++func (s *agentStream) close() {
++	s.stall.Stop()
++	s.cancel()
++	s.body.Close()
++}
++
++func missingTables(identifiers []string) error {
++	missing := make([]common.QualifiedTable, 0, len(identifiers))
++	for _, identifier := range identifiers {
++		table, err := common.ParseTableIdentifier(identifier)
++		if err != nil {
++			return err
++		}
++		missing = append(missing, *table)
++	}
++	return common.NewSourceTablesMissingError(missing)
++}
+diff --git a/flow/connectors/derby/cdc.go b/flow/connectors/derby/cdc.go
+new file mode 100644
+index 0000000..19a0c53
+--- /dev/null
++++ b/flow/connectors/derby/cdc.go
+@@ -0,0 +1,292 @@
++package connderby
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"log/slog"
++	"net/url"
++	"slices"
++	"strconv"
++	"time"
++
++	"github.com/PeerDB-io/peerdb/flow/connectors/utils/monitoring"
++	"github.com/PeerDB-io/peerdb/flow/generated/protos"
++	"github.com/PeerDB-io/peerdb/flow/internal"
++	"github.com/PeerDB-io/peerdb/flow/model"
++	"github.com/PeerDB-io/peerdb/flow/otel_metrics"
++	"github.com/PeerDB-io/peerdb/flow/shared"
++	"github.com/PeerDB-io/peerdb/flow/shared/types"
++)
++
++// how often to move the slot forward while no mirrored table changes
++const inactiveOffsetInterval = time.Minute
++
++func slotName(flowJobName string) string {
++	return "peerdb:" + flowJobName
++}
++
++func (c *DerbyConnector) EnsurePullability(
++	ctx context.Context, req *protos.EnsurePullabilityBatchInput,
++) (*protos.EnsurePullabilityBatchOutput, error) {
++	return nil, nil
++}
++
++func (c *DerbyConnector) ExportTxSnapshot(
++	context.Context, string, []*protos.TableMapping, map[string]string,
++) (*protos.ExportTxSnapshotOutput, any, error) {
++	return nil, nil, nil
++}
++
++func (c *DerbyConnector) FinishExport(any) error {
++	return nil
++}
++
++func (c *DerbyConnector) SetupReplConn(context.Context, map[string]string) error {
++	return nil
++}
++
++// SetupReplication makes the agent keep changes from now on. The initial copy comes later, so changes made in between
++// are applied on top of it.
++func (c *DerbyConnector) SetupReplication(
++	ctx context.Context, catalogPool shared.CatalogPool, req *protos.SetupReplicationInput,
++) (model.SetupReplicationResult, error) {
++	status, err := c.agent.status(ctx)
++	if err != nil {
++		return model.SetupReplicationResult{}, err
++	}
++	if err := c.agent.acknowledge(ctx, slotName(req.FlowJobName), status.Journal.End); err != nil {
++		return model.SetupReplicationResult{}, err
++	}
++	if err := c.SetLastOffset(ctx, req.FlowJobName, model.CdcCheckpoint{ID: status.Journal.End}); err != nil {
++		return model.SetupReplicationResult{}, fmt.Errorf("failed to set last offset: %w", err)
++	}
++	return model.SetupReplicationResult{}, nil
++}
++
++func (c *DerbyConnector) UpdateReplStateLastOffset(ctx context.Context, lastOffset model.CdcCheckpoint) error {
++	return c.confirm(ctx, ctx.Value(shared.FlowNameKey).(string), lastOffset.ID)
++}
++
++func (c *DerbyConnector) confirm(ctx context.Context, flowJobName string, pos int64) error {
++	if err := c.SetLastOffset(ctx, flowJobName, model.CdcCheckpoint{ID: pos}); err != nil {
++		return err
++	}
++	return c.agent.acknowledge(ctx, slotName(flowJobName), pos)
++}
++
++func (c *DerbyConnector) PullFlowCleanup(ctx context.Context, jobName string) error {
++	return c.agent.dropSlot(ctx, slotName(jobName))
++}
++
++// mirroredTable is a table of the stream together with where its rows go.
++type mirroredTable struct {
++	*agentTable
++	mapping     model.SourceTableMapping
++	destination protos.DBType
++}
++
++func (t *mirroredTable) excluded(name string) bool {
++	_, ok := t.mapping.Exclude[name]
++	return ok
++}
++
++func (t *mirroredTable) items(row []json.RawMessage, sourceSchemaColumn bool) (model.RecordItems, error) {
++	items := model.NewRecordItems(len(row))
++	for i, raw := range row {
++		column := &t.Columns[i]
++		if t.excluded(column.Name) {
++			continue
++		}
++		value, err := column.value(raw, t.destination)
++		if err != nil {
++			return items, fmt.Errorf("table %s: %w", t.identifier(), err)
++		}
++		items.AddColumn(column.Name, value)
++	}
++	if sourceSchemaColumn {
++		items.AddColumn("_peerdb_source_schema", types.QValueString{Val: t.Schema})
++	}
++	return items, nil
++}
++
++func (t *mirroredTable) sameKey(line *agentLine) bool {
++	for _, k := range t.Key {
++		if string(line.Before[k]) != string(line.After[k]) {
++			return false
++		}
++	}
++	return true
++}
++
++// records converts a row change. A changed key becomes a delete and an insert: destinations match rows by key.
++func (t *mirroredTable) records(line *agentLine, sourceSchemaColumn bool) ([]model.Record[model.RecordItems], error) {
++	base := model.BaseRecord{CheckpointID: line.Pos, CommitTimeNano: line.TsMs * int64(time.Millisecond), TransactionID: line.Xid}
++	var before, after model.RecordItems
++	var err error
++	if line.Before != nil {
++		if before, err = t.items(line.Before, sourceSchemaColumn); err != nil {
++			return nil, err
++		}
++	}
++	if line.After != nil {
++		if after, err = t.items(line.After, sourceSchemaColumn); err != nil {
++			return nil, err
++		}
++	}
++	if line.Before != nil && line.After != nil && t.sameKey(line) {
++		return []model.Record[model.RecordItems]{&model.UpdateRecord[model.RecordItems]{
++			BaseRecord: base, OldItems: before, NewItems: after,
++			SourceTableName: t.identifier(), DestinationTableName: t.mapping.Name,
++		}}, nil
++	}
++	records := make([]model.Record[model.RecordItems], 0, 2)
++	if line.Before != nil {
++		records = append(records, &model.DeleteRecord[model.RecordItems]{
++			BaseRecord: base, Items: before, SourceTableName: t.identifier(), DestinationTableName: t.mapping.Name,
++		})
++	}
++	if line.After != nil {
++		records = append(records, &model.InsertRecord[model.RecordItems]{
++			BaseRecord: base, Items: after, SourceTableName: t.identifier(), DestinationTableName: t.mapping.Name,
++		})
++	}
++	return records, nil
++}
++
++// announce takes in a new or changed table definition. New columns are passed on; what PeerDB cannot express is an error.
++func (c *DerbyConnector) announce(
++	ctx context.Context,
++	catalogPool shared.CatalogPool,
++	req *model.PullRecordsRequest[model.RecordItems],
++	table *mirroredTable,
++) error {
++	schema := req.TableNameSchemaMapping[table.mapping.Name]
++	if schema == nil {
++		return fmt.Errorf("no schema for table %s", table.identifier())
++	}
++	if key := includedKey(table.agentTable, table.excluded); !slices.Equal(key, schema.PrimaryKeyColumns) {
++		return fmt.Errorf("the primary key of %s changed from %v to %v, resync the mirror", table.identifier(), schema.PrimaryKeyColumns, key)
++	}
++	var added []*protos.FieldDescription
++	for i := range table.Columns {
++		if table.excluded(table.Columns[i].Name) {
++			continue
++		}
++		field, err := table.Columns[i].field()
++		if err != nil {
++			return err
++		}
++		known := slices.IndexFunc(schema.Columns, func(f *protos.FieldDescription) bool { return f.Name == field.Name })
++		if known < 0 {
++			added = append(added, field)
++		} else if schema.Columns[known].Type != field.Type {
++			return fmt.Errorf("column %s of %s changed from %s to %s, resync the mirror",
++				field.Name, table.identifier(), schema.Columns[known].Type, field.Type)
++		}
++	}
++	if len(added) == 0 {
++		return nil
++	}
++	schema.Columns = append(schema.Columns, added...)
++	delta := &protos.TableSchemaDelta{
++		SrcTableName:    table.identifier(),
++		DstTableName:    table.mapping.Name,
++		AddedColumns:    added,
++		System:          protos.TypeSystem_Q,
++		NullableEnabled: schema.NullableEnabled,
++	}
++	req.RecordStream.AddSchemaDelta(req.TableNameMapping, delta)
++	return monitoring.AuditSchemaDelta(ctx, catalogPool.Pool, req.FlowJobName, delta)
++}
++
++func (c *DerbyConnector) PullRecords(
++	ctx context.Context,
++	catalogPool shared.CatalogPool,
++	otelManager *otel_metrics.OtelManager,
++	req *model.PullRecordsRequest[model.RecordItems],
++) error {
++	defer req.RecordStream.Close()
++
++	sourceSchemaColumn, err := internal.PeerDBSourceSchemaAsDestinationColumn(ctx, req.Env)
++	if err != nil {
++		return err
++	}
++	names := make([]string, 0, len(req.TableNameMapping))
++	for name := range req.TableNameMapping {
++		names = append(names, name)
++	}
++	stream, err := c.agent.stream(ctx, names, url.Values{
++		"slot": {slotName(req.FlowJobName)}, "from": {strconv.FormatInt(req.LastOffset.ID, 10)},
++	})
++	if err != nil {
++		return err
++	}
++	defer stream.close()
++
++	tables := make(map[uint32]*mirroredTable, len(req.TableNameMapping))
++	var recordCount uint32
++	var deadline time.Time
++	defer func() {
++		otelManager.Metrics.FetchedBytesCounter.Add(ctx, stream.bytes)
++		c.logger.Info("[derby] PullRecords finished streaming",
++			slog.Uint64("records", uint64(recordCount)), slog.Int64("bytes", stream.bytes))
++	}()
++
++	inactiveSince := time.Now()
++	// A batch ends only between transactions: at a commit, or when the agent has nothing more to send.
++	for {
++		line, err := stream.next()
++		if err != nil {
++			if ctx.Err() != nil {
++				return ctx.Err()
++			}
++			return err
++		}
++		switch line.Kind {
++		case "table":
++			mapping, ok := req.TableNameMapping[line.Table.identifier()]
++			if !ok {
++				continue
++			}
++			table := &mirroredTable{agentTable: line.Table, mapping: mapping, destination: c.cdcDestination}
++			if err := c.announce(ctx, catalogPool, req, table); err != nil {
++				return err
++			}
++			tables[line.Table.ID] = table
++		case "drop":
++			c.logger.Warn("[derby] table was dropped or renamed, keeping its rows at the destination",
++				slog.String("table", line.Table.identifier()))
++		case "row":
++			table, ok := tables[line.T]
++			if !ok {
++				continue
++			}
++			records, err := table.records(line, sourceSchemaColumn)
++			if err != nil {
++				return err
++			}
++			for _, record := range records {
++				if err := req.RecordStream.AddRecord(ctx, record); err != nil {
++					return err
++				}
++				recordCount++
++			}
++			if deadline.IsZero() {
++				deadline = time.Now().Add(req.IdleTimeout)
++			}
++		case "commit", "idle":
++			req.RecordStream.UpdateLatestCheckpointID(line.Pos)
++			if recordCount > 0 {
++				if recordCount >= req.MaxBatchSize || time.Now().After(deadline) {
++					return nil
++				}
++			} else if time.Since(inactiveSince) > inactiveOffsetInterval {
++				inactiveSince = time.Now()
++				if err := c.confirm(ctx, req.FlowJobName, line.Pos); err != nil {
++					c.logger.Warn("[derby] failed to update offset while inactive", slog.Any("error", err))
++				}
++			}
++		}
++	}
++}
+diff --git a/flow/connectors/derby/derby.go b/flow/connectors/derby/derby.go
+new file mode 100644
+index 0000000..eb86afe
+--- /dev/null
++++ b/flow/connectors/derby/derby.go
+@@ -0,0 +1,236 @@
++// Package connderby is a source connector for Apache Derby. Derby has no replication protocol, so changes come from
++// the derbycdc agent, which runs next to the database, reads its transaction log and serves changes over HTTP.
++package connderby
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/url"
++	"slices"
++	"strings"
++	"time"
++
++	"go.temporal.io/sdk/log"
++
++	metadataStore "github.com/PeerDB-io/peerdb/flow/connectors/external_metadata"
++	"github.com/PeerDB-io/peerdb/flow/connectors/utils"
++	"github.com/PeerDB-io/peerdb/flow/generated/protos"
++	"github.com/PeerDB-io/peerdb/flow/internal"
++)
++
++type DerbyConnector struct {
++	*metadataStore.PostgresMetadata
++	logger log.Logger
++	ssh    *utils.SSHTunnel
++	agent  *agentClient
++	// destination of the changes that PullRecords reads
++	cdcDestination protos.DBType
++}
++
++func NewDerbyConnector(ctx context.Context, config *protos.DerbyConfig, cdcDestination protos.DBType) (*DerbyConnector, error) {
++	parsed, err := url.Parse(config.Url)
++	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
++		return nil, errors.New("the derbycdc agent URL must look like http://host:7432")
++	}
++	pgMetadata, err := metadataStore.NewPostgresMetadata(ctx)
++	if err != nil {
++		return nil, err
++	}
++	ssh, err := utils.NewSSHTunnel(ctx, config.SshConfig)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create ssh tunnel: %w", err)
++	}
++	transport := &http.Transport{
++		DialContext:           (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
++		TLSHandshakeTimeout:   30 * time.Second,
++		ResponseHeaderTimeout: streamStallTimeout,
++	}
++	if ssh.IsActive() {
++		transport.DialContext = ssh.DialContext
++	}
++	return &DerbyConnector{
++		PostgresMetadata: pgMetadata,
++		logger:           internal.LoggerFromCtx(ctx),
++		ssh:              ssh,
++		cdcDestination:   cdcDestination,
++		agent: &agentClient{
++			http:  &http.Client{Transport: transport},
++			url:   strings.TrimRight(config.Url, "/"),
++			token: config.Token,
++		},
++	}, nil
++}
++
++func (c *DerbyConnector) Close() error {
++	if c == nil {
++		return nil
++	}
++	c.agent.http.CloseIdleConnections()
++	return c.ssh.Close()
++}
++
++func (c *DerbyConnector) ConnectionActive(ctx context.Context) error {
++	_, err := c.agent.status(ctx)
++	return err
++}
++
++// ValidateCheck also proves that the token is accepted and that the agent has read the database.
++func (c *DerbyConnector) ValidateCheck(ctx context.Context) error {
++	_, err := c.agent.tables(ctx)
++	return err
++}
++
++func (c *DerbyConnector) GetVersion(ctx context.Context) (string, error) {
++	status, err := c.agent.status(ctx)
++	if err != nil {
++		return "", err
++	}
++	return status.Version, nil
++}
++
++func (c *DerbyConnector) ValidateMirrorSource(ctx context.Context, cfg *protos.FlowConnectionConfigsCore) error {
++	tables, err := c.agent.tables(ctx)
++	if err != nil {
++		return err
++	}
++	var missing []string
++	for _, tm := range cfg.TableMappings {
++		if _, ok := tables[tm.SourceTableIdentifier]; !ok {
++			missing = append(missing, tm.SourceTableIdentifier)
++		}
++	}
++	if len(missing) > 0 {
++		return missingTables(missing)
++	}
++	return nil
++}
++
++func (c *DerbyConnector) GetTableSchema(
++	ctx context.Context,
++	env map[string]string,
++	version uint32,
++	system protos.TypeSystem,
++	tableMappings []*protos.TableMapping,
++) (map[string]*protos.TableSchema, error) {
++	nullableEnabled, err := internal.PeerDBNullable(ctx, env)
++	if err != nil {
++		return nil, err
++	}
++	tables, err := c.agent.tables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	res := make(map[string]*protos.TableSchema, len(tableMappings))
++	for _, tm := range tableMappings {
++		table, ok := tables[tm.SourceTableIdentifier]
++		if !ok {
++			return nil, missingTables([]string{tm.SourceTableIdentifier})
++		}
++		columns := make([]*protos.FieldDescription, 0, len(table.Columns))
++		for i := range table.Columns {
++			if slices.Contains(tm.Exclude, table.Columns[i].Name) {
++				continue
++			}
++			field, err := table.Columns[i].field()
++			if err != nil {
++				return nil, err
++			}
++			columns = append(columns, field)
++		}
++		res[tm.SourceTableIdentifier] = &protos.TableSchema{
++			TableIdentifier:   tm.SourceTableIdentifier,
++			PrimaryKeyColumns: includedKey(table, func(name string) bool { return slices.Contains(tm.Exclude, name) }),
++			System:            system,
++			NullableEnabled:   nullableEnabled,
++			Columns:           columns,
++		}
++	}
++	return res, nil
++}
++
++func includedKey(table *agentTable, excluded func(string) bool) []string {
++	return slices.DeleteFunc(table.keyColumns(), excluded)
++}
++
++func (c *DerbyConnector) GetAllTables(ctx context.Context) (*protos.AllTablesResponse, error) {
++	tables, err := c.sortedTables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	names := make([]string, len(tables))
++	for i, table := range tables {
++		names[i] = table.identifier()
++	}
++	return &protos.AllTablesResponse{Tables: names}, nil
++}
++
++func (c *DerbyConnector) GetSchemas(ctx context.Context) (*protos.PeerSchemasResponse, error) {
++	tables, err := c.sortedTables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	schemas := make([]string, 0, 1)
++	for _, table := range tables {
++		if !slices.Contains(schemas, table.Schema) {
++			schemas = append(schemas, table.Schema)
++		}
++	}
++	return &protos.PeerSchemasResponse{Schemas: schemas}, nil
++}
++
++func (c *DerbyConnector) GetTablesInSchema(ctx context.Context, schema string, cdcEnabled bool) (*protos.SchemaTablesResponse, error) {
++	tables, err := c.sortedTables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	res := make([]*protos.TableResponse, 0, len(tables))
++	for _, table := range tables {
++		if table.Schema == schema {
++			res = append(res, &protos.TableResponse{TableName: table.Name, CanMirror: true})
++		}
++	}
++	return &protos.SchemaTablesResponse{Tables: res}, nil
++}
++
++func (c *DerbyConnector) GetColumns(ctx context.Context, version uint32, schema string, table string) (*protos.TableColumnsResponse, error) {
++	tables, err := c.agent.tables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	def, ok := tables[schema+"."+table]
++	if !ok {
++		return nil, missingTables([]string{schema + "." + table})
++	}
++	columns := make([]*protos.ColumnsItem, len(def.Columns))
++	for i := range def.Columns {
++		column := &def.Columns[i]
++		kind, err := column.qkind()
++		if err != nil {
++			return nil, err
++		}
++		columns[i] = &protos.ColumnsItem{
++			Name:     column.Name,
++			Type:     column.Type,
++			IsKey:    slices.Contains(def.Key, i),
++			Qkind:    string(kind),
++			Nullable: column.Nullable,
++		}
++	}
++	return &protos.TableColumnsResponse{Columns: columns}, nil
++}
++
++func (c *DerbyConnector) sortedTables(ctx context.Context) ([]*agentTable, error) {
++	tables, err := c.agent.tables(ctx)
++	if err != nil {
++		return nil, err
++	}
++	sorted := make([]*agentTable, 0, len(tables))
++	for _, table := range tables {
++		sorted = append(sorted, table)
++	}
++	slices.SortFunc(sorted, func(a, b *agentTable) int { return strings.Compare(a.identifier(), b.identifier()) })
++	return sorted, nil
++}
+diff --git a/flow/connectors/derby/qrep.go b/flow/connectors/derby/qrep.go
+new file mode 100644
+index 0000000..061f8f6
+--- /dev/null
++++ b/flow/connectors/derby/qrep.go
+@@ -0,0 +1,98 @@
++package connderby
++
++import (
++	"context"
++	"fmt"
++	"net/url"
++	"slices"
++
++	"github.com/PeerDB-io/peerdb/flow/connectors/utils"
++	"github.com/PeerDB-io/peerdb/flow/generated/protos"
++	"github.com/PeerDB-io/peerdb/flow/model"
++	"github.com/PeerDB-io/peerdb/flow/otel_metrics"
++	"github.com/PeerDB-io/peerdb/flow/shared"
++	"github.com/PeerDB-io/peerdb/flow/shared/types"
++)
++
++// GetQRepPartitions returns the table as a whole: the agent reads its own copy, front to back. Tables load in parallel.
++func (c *DerbyConnector) GetQRepPartitions(
++	ctx context.Context, config *protos.QRepConfig, last *protos.QRepPartition,
++) ([]*protos.QRepPartition, error) {
++	return utils.FullTablePartition(), nil
++}
++
++func (c *DerbyConnector) GetDefaultPartitionKeyForTables(
++	ctx context.Context, input *protos.GetDefaultPartitionKeyForTablesInput,
++) (*protos.GetDefaultPartitionKeyForTablesOutput, error) {
++	return &protos.GetDefaultPartitionKeyForTablesOutput{TableDefaultPartitionKeyMapping: map[string]string{}}, nil
++}
++
++func (c *DerbyConnector) PullQRepRecords(
++	ctx context.Context,
++	catalogPool shared.CatalogPool,
++	otelManager *otel_metrics.OtelManager,
++	config *protos.QRepConfig,
++	dstType protos.DBType,
++	partition *protos.QRepPartition,
++	stream *model.QRecordStream,
++) (int64, int64, error) {
++	// without a slot: SetupReplication already makes the agent keep every change since before this snapshot
++	source, err := c.agent.stream(ctx, []string{config.WatermarkTable}, url.Values{"snapshot": {"always"}, "follow": {"false"}})
++	if err != nil {
++		return 0, 0, err
++	}
++	defer source.close()
++
++	var table *agentTable
++	var included []int
++	var records int64
++	for {
++		line, err := source.next()
++		if err != nil {
++			return 0, 0, err
++		}
++		switch line.Kind {
++		case "table":
++			if line.Table.identifier() != config.WatermarkTable {
++				continue
++			}
++			table = line.Table
++			var schema types.QRecordSchema
++			for i := range table.Columns {
++				column := &table.Columns[i]
++				if slices.Contains(config.Exclude, column.Name) {
++					continue
++				}
++				kind, err := column.qkind()
++				if err != nil {
++					return 0, 0, err
++				}
++				included = append(included, i)
++				schema.Fields = append(schema.Fields, types.QField{
++					Name: column.Name, Type: kind, Precision: column.Precision, Scale: column.Scale, Nullable: column.Nullable,
++				})
++			}
++			stream.SetSchema(schema)
++		case "row":
++			if table == nil || line.T != table.ID {
++				continue
++			}
++			record := make([]types.QValue, len(included))
++			for i, column := range included {
++				if record[i], err = table.Columns[column].value(line.After[column], dstType); err != nil {
++					return 0, 0, err
++				}
++			}
++			if err := stream.Send(ctx, record); err != nil {
++				return 0, 0, fmt.Errorf("failed to send record to stream: %w", err)
++			}
++			records++
++		case "snapshot_end":
++			if table == nil {
++				return 0, 0, missingTables([]string{config.WatermarkTable})
++			}
++			otelManager.Metrics.FetchedBytesCounter.Add(ctx, source.bytes)
++			return records, source.bytes, nil
++		}
++	}
++}
+diff --git a/flow/connectors/derby/types.go b/flow/connectors/derby/types.go
+new file mode 100644
+index 0000000..5c1f09b
+--- /dev/null
++++ b/flow/connectors/derby/types.go
+@@ -0,0 +1,134 @@
++package connderby
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/shopspring/decimal"
++
++	"github.com/PeerDB-io/peerdb/flow/generated/protos"
++	"github.com/PeerDB-io/peerdb/flow/shared/datatypes"
++	"github.com/PeerDB-io/peerdb/flow/shared/types"
++)
++
++func (c *agentColumn) qkind() (types.QValueKind, error) {
++	switch c.Type {
++	case "smallint":
++		return types.QValueKindInt16, nil
++	case "integer":
++		return types.QValueKindInt32, nil
++	case "bigint":
++		return types.QValueKindInt64, nil
++	case "real":
++		return types.QValueKindFloat32, nil
++	case "double":
++		return types.QValueKindFloat64, nil
++	case "boolean":
++		return types.QValueKindBoolean, nil
++	case "decimal":
++		return types.QValueKindNumeric, nil
++	case "char", "varchar", "long_varchar", "clob", "xml":
++		return types.QValueKindString, nil
++	case "binary", "varbinary", "long_varbinary", "blob", "udt":
++		return types.QValueKindBytes, nil
++	case "date":
++		return types.QValueKindDate, nil
++	case "time":
++		return types.QValueKindTime, nil
++	case "timestamp":
++		return types.QValueKindTimestamp, nil
++	default:
++		return types.QValueKindInvalid, fmt.Errorf("unknown Derby type %s of column %s", c.Type, c.Name)
++	}
++}
++
++func (c *agentColumn) field() (*protos.FieldDescription, error) {
++	kind, err := c.qkind()
++	if err != nil {
++		return nil, err
++	}
++	typmod := int32(-1)
++	if kind == types.QValueKindNumeric {
++		typmod = datatypes.MakeNumericTypmod(int32(c.Precision), int32(c.Scale))
++	}
++	return &protos.FieldDescription{Name: c.Name, Type: string(kind), TypeModifier: typmod, Nullable: c.Nullable}, nil
++}
++
++func parse[T any](raw json.RawMessage) (T, error) {
++	var v T
++	err := json.Unmarshal(raw, &v)
++	return v, err
++}
++
++func (c *agentColumn) value(raw json.RawMessage, destination protos.DBType) (types.QValue, error) {
++	kind, err := c.qkind()
++	if err != nil {
++		return nil, err
++	}
++	if bytes.Equal(raw, []byte("null")) {
++		return types.QValueNull(kind), nil
++	}
++	qv, err := decode(kind, c, raw)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read column %s: %w", c.Name, err)
++	}
++	if s, ok := qv.(types.QValueString); ok && destination == protos.DBType_POSTGRES {
++		// Derby strings can contain U+0000, Postgres text cannot
++		return types.QValueString{Val: strings.ReplaceAll(s.Val, "\x00", "")}, nil
++	}
++	return qv, nil
++}
++
++func decode(kind types.QValueKind, c *agentColumn, raw json.RawMessage) (types.QValue, error) {
++	switch kind {
++	case types.QValueKindInt16:
++		v, err := parse[int16](raw)
++		return types.QValueInt16{Val: v}, err
++	case types.QValueKindInt32:
++		v, err := parse[int32](raw)
++		return types.QValueInt32{Val: v}, err
++	case types.QValueKindInt64:
++		v, err := parse[int64](raw)
++		return types.QValueInt64{Val: v}, err
++	case types.QValueKindFloat32:
++		v, err := parse[float32](raw)
++		return types.QValueFloat32{Val: v}, err
++	case types.QValueKindFloat64:
++		v, err := parse[float64](raw)
++		return types.QValueFloat64{Val: v}, err
++	case types.QValueKindBoolean:
++		v, err := parse[bool](raw)
++		return types.QValueBoolean{Val: v}, err
++	case types.QValueKindBytes:
++		v, err := parse[[]byte](raw)
++		return types.QValueBytes{Val: v}, err
++	}
++
++	s, err := parse[string](raw)
++	if err != nil {
++		return nil, err
++	}
++	switch kind {
++	case types.QValueKindNumeric:
++		v, err := decimal.NewFromString(s)
++		return types.QValueNumeric{Val: v, Precision: c.Precision, Scale: c.Scale}, err
++	case types.QValueKindDate:
++		v, err := time.Parse(time.DateOnly, s)
++		return types.QValueDate{Val: v}, err
++	case types.QValueKindTimestamp:
++		v, err := time.Parse(time.DateTime, s) // also accepts a fraction
++		return types.QValueTimestamp{Val: v}, err
++	case types.QValueKindTime:
++		// not time.Parse: Derby accepts 24:00:00
++		var h, m, sec int64
++		if _, err := fmt.Sscanf(s, "%d:%d:%d", &h, &m, &sec); err != nil {
++			return nil, err
++		}
++		return types.QValueTime{Val: time.Duration(h*3600+m*60+sec) * time.Second}, nil
++	default:
++		return types.QValueString{Val: s}, nil
++	}
++}
+diff --git a/flow/connectors/utils/peers.go b/flow/connectors/utils/peers.go
+index c231786..c9c9e7f 100644
+--- a/flow/connectors/utils/peers.go
++++ b/flow/connectors/utils/peers.go
+@@ -99,6 +99,12 @@ func CreatePeerNoValidate(
+ 			return wrongConfigResponse, nil
+ 		}
+ 		innerConfig = crdbConfigObject.CockroachdbConfig
++	case protos.DBType_DERBY:
++		derbyConfigObject, ok := config.(*protos.Peer_DerbyConfig)
++		if !ok {
++			return wrongConfigResponse, nil
++		}
++		innerConfig = derbyConfigObject.DerbyConfig
+ 	default:
+ 		return wrongConfigResponse, nil
+ 	}
+diff --git a/protos/peers.proto b/protos/peers.proto
+index 79f134f..aa26bf3 100644
+--- a/protos/peers.proto
++++ b/protos/peers.proto
+@@ -165,6 +165,14 @@ message CockroachDBConfig {
+   optional ClientTlsConfig client_tls = 11;
+ }
+ 
++// Apache Derby, read through a derbycdc agent running next to the database
++message DerbyConfig {
++  // address of the agent, for example http://derby-host:7432
++  string url = 1;
++  string token = 2 [(peerdb_redacted) = true];
++  optional SSHConfig ssh_config = 3;
++}
++
+ message EventHubConfig {
+   string namespace = 1;
+   string resource_group = 2;
+@@ -313,6 +321,7 @@ enum DBType {
+   EVENTHUBS = 11;
+   ELASTICSEARCH = 12;
+   COCKROACHDB = 13;
++  DERBY = 14;
+   DBTYPE_UNKNOWN = -1;
+ }
+ 
+@@ -354,5 +363,6 @@ message Peer {
+     ElasticsearchConfig elasticsearch_config = 14;
+     MySqlConfig mysql_config = 15;
+     CockroachDBConfig cockroachdb_config = 16;
++    DerbyConfig derby_config = 17;
+   }
+ }
+diff --git a/ui/app/api/peer-types/route.ts b/ui/app/api/peer-types/route.ts
+index 015a376..512f9fa 100644
+--- a/ui/app/api/peer-types/route.ts
++++ b/ui/app/api/peer-types/route.ts
+@@ -42,6 +42,7 @@ export async function GET(request: NextRequest) {
+     'NEON',
+     'MONGO',
+     'COCKROACHDB',
++    'DERBY',
+   ];
+   if (process.env.SUPABASE_ID) {
+     postgresTypes.push({
+diff --git a/ui/app/dto/PeersDTO.ts b/ui/app/dto/PeersDTO.ts
+index 88e25af..8e64dfa 100644
+--- a/ui/app/dto/PeersDTO.ts
++++ b/ui/app/dto/PeersDTO.ts
+@@ -2,6 +2,7 @@ import {
+   BigqueryConfig,
+   ClickhouseConfig,
+   CockroachDBConfig,
++  DerbyConfig,
+   ElasticsearchConfig,
+   EventHubConfig,
+   EventHubGroupConfig,
+@@ -17,6 +18,7 @@ import {
+ export type PeerConfig =
+   | PostgresConfig
+   | CockroachDBConfig
++  | DerbyConfig
+   | MySqlConfig
+   | MongoConfig
+   | SnowflakeConfig
+diff --git a/ui/app/peers/create/[peerType]/handlers.ts b/ui/app/peers/create/[peerType]/handlers.ts
+index 6c1ad94..f01f1ae 100644
+--- a/ui/app/peers/create/[peerType]/handlers.ts
++++ b/ui/app/peers/create/[peerType]/handlers.ts
+@@ -4,6 +4,7 @@ import {
+   ClickhouseConfig,
+   CockroachDBConfig,
+   DBType,
++  DerbyConfig,
+   ElasticsearchConfig,
+   EventHubGroupConfig,
+   KafkaConfig,
+@@ -29,6 +30,7 @@ import {
+   bqSchema,
+   chSchema,
+   crdbSchema,
++  derbySchema,
+   ehGroupSchema,
+   esSchema,
+   kaSchema,
+@@ -113,6 +115,12 @@ function constructPeer(
+         type: DBType.MONGO,
+         mongoConfig: config as MongoConfig,
+       };
++    case 'DERBY':
++      return {
++        name,
++        type: DBType.DERBY,
++        derbyConfig: config as DerbyConfig,
++      };
+     case 'COCKROACHDB':
+       return {
+         name,
+@@ -202,6 +210,11 @@ async function validateFields(
+       if (!mongoConfig.success)
+         validationErr = mongoConfig.error.issues[0].message;
+       break;
++    case 'DERBY':
++      const derbyConfig = derbySchema.safeParse(config);
++      if (!derbyConfig.success)
++        validationErr = derbyConfig.error.issues[0].message;
++      break;
+     case 'COCKROACHDB':
+       const crdbConfig = crdbSchema.safeParse(config);
+       if (!crdbConfig.success)
+diff --git a/ui/app/peers/create/[peerType]/helpers/common.ts b/ui/app/peers/create/[peerType]/helpers/common.ts
+index 58139c3..afa1484 100644
+--- a/ui/app/peers/create/[peerType]/helpers/common.ts
++++ b/ui/app/peers/create/[peerType]/helpers/common.ts
+@@ -2,6 +2,7 @@ import { PeerConfig, PeerSetter } from '@/app/dto/PeersDTO';
+ import { blankBigquerySetting } from './bq';
+ import { blankClickHouseSetting } from './ch';
+ import { blankCockroachDBSetting } from './crdb';
++import { blankDerbySetting } from './derby';
+ import { blankEventHubGroupSetting } from './eh';
+ import { blankElasticsearchSetting } from './es';
+ import { blankKafkaSetting } from './ka';
+@@ -38,6 +39,8 @@ export function getBlankSetting(dbType: string): PeerConfig {
+       return blankBigquerySetting;
+     case 'CLICKHOUSE':
+       return blankClickHouseSetting;
++    case 'DERBY':
++      return blankDerbySetting;
+     case 'COCKROACHDB':
+       return blankCockroachDBSetting;
+     case 'PUBSUB':
+diff --git a/ui/app/peers/create/[peerType]/helpers/derby.ts b/ui/app/peers/create/[peerType]/helpers/derby.ts
+new file mode 100644
+index 0000000..0c4a31e
+--- /dev/null
++++ b/ui/app/peers/create/[peerType]/helpers/derby.ts
+@@ -0,0 +1,28 @@
++import { DerbyConfig } from '@/grpc_generated/peers';
++
++import { PeerSetting } from './common';
++
++export const derbySetting: PeerSetting[] = [
++  {
++    label: 'Agent URL',
++    field: 'url',
++    stateHandler: (value, setter) =>
++      setter((curr) => ({ ...curr, url: value as string })),
++    placeholder: 'http://derby-host:7432',
++    tips: 'Address of the derbycdc agent running next to the Derby database.',
++  },
++  {
++    label: 'Agent Token',
++    field: 'token',
++    stateHandler: (value, setter) =>
++      setter((curr) => ({ ...curr, token: value as string })),
++    type: 'password',
++    optional: true,
++    tips: "The token from the agent's [server] section.",
++  },
++];
++
++export const blankDerbySetting: DerbyConfig = {
++  url: '',
++  token: '',
++};
+diff --git a/ui/app/peers/create/[peerType]/page.tsx b/ui/app/peers/create/[peerType]/page.tsx
+index 507ce2e..87f148b 100644
+--- a/ui/app/peers/create/[peerType]/page.tsx
++++ b/ui/app/peers/create/[peerType]/page.tsx
+@@ -4,6 +4,7 @@ import GuideForDestinationSetup from '@/app/mirrors/create/cdc/guide';
+ import BigqueryForm from '@/components/PeerForms/BigqueryConfig';
+ import ClickHouseForm from '@/components/PeerForms/ClickhouseConfig';
+ import CockroachDBForm from '@/components/PeerForms/CockroachDBForm';
++import DerbyForm from '@/components/PeerForms/DerbyForm';
+ import KafkaForm from '@/components/PeerForms/KafkaConfig';
+ import MongoForm from '@/components/PeerForms/MongoForm';
+ import MySqlForm from '@/components/PeerForms/MySqlForm';
+@@ -19,6 +20,7 @@ import EventhubsForm from '@/components/PeerForms/Eventhubs/EventhubGroupConfig'
+ import ThemedToastContainer from '@/components/ThemedToastContainer';
+ import {
+   CockroachDBConfig,
++  DerbyConfig,
+   ElasticsearchConfig,
+   EventHubGroupConfig,
+   MongoConfig,
+@@ -39,6 +41,7 @@ import { handleCreate, handleValidate } from './handlers';
+ import { clickhouseSetting } from './helpers/ch';
+ import { getBlankSetting } from './helpers/common';
+ import { cockroachdbSetting } from './helpers/crdb';
++import { derbySetting } from './helpers/derby';
+ import { mongoSetting } from './helpers/mo';
+ import { mysqlSetting } from './helpers/my';
+ import { postgresSetting } from './helpers/pg';
+@@ -104,6 +107,14 @@ export default function CreateConfig({ params }: CreateConfigProps) {
+         return (
+           <ClickHouseForm settings={clickhouseSetting} setter={setConfig} />
+         );
++      case 'DERBY':
++        return (
++          <DerbyForm
++            settings={derbySetting}
++            setter={setConfig}
++            config={config as DerbyConfig}
++          />
++        );
+       case 'COCKROACHDB':
+         return (
+           <CockroachDBForm
+diff --git a/ui/app/peers/create/[peerType]/schema.ts b/ui/app/peers/create/[peerType]/schema.ts
+index 55c0e3f..9b8cf56 100644
+--- a/ui/app/peers/create/[peerType]/schema.ts
++++ b/ui/app/peers/create/[peerType]/schema.ts
+@@ -136,6 +136,13 @@ export const pgSchema = z.object({
+   sshConfig: sshSchema,
+ });
+ 
++export const derbySchema = z.object({
++  url: z
++    .string({ error: () => 'Agent URL is required' })
++    .regex(/^https?:\/\/[^/]+/, 'Agent URL must look like http://host:7432'),
++  token: z.string().optional(),
++});
++
+ export const crdbSchema = z.object({
+   host: z.string().min(1, 'Host is required').max(255),
+   port: z.int().min(1).max(65535),
+diff --git a/ui/components/PeerComponent.tsx b/ui/components/PeerComponent.tsx
+index 127e3bc..f630edc 100644
+--- a/ui/components/PeerComponent.tsx
++++ b/ui/components/PeerComponent.tsx
+@@ -58,6 +58,9 @@ export function DBTypeToImageMapping(peerType: DBType | string) {
+     case DBType.MONGO:
+     case 'MONGO':
+       return '/svgs/mongo.svg';
++    case DBType.DERBY:
++    case 'DERBY':
++      return '/svgs/derby.svg';
+     case DBType.COCKROACHDB:
+     case 'COCKROACHDB':
+       return '/svgs/cockroachdb.svg';
+diff --git a/ui/components/PeerForms/DerbyForm.tsx b/ui/components/PeerForms/DerbyForm.tsx
+new file mode 100644
+index 0000000..cf7fb1e
+--- /dev/null
++++ b/ui/components/PeerForms/DerbyForm.tsx
+@@ -0,0 +1,47 @@
++'use client';
++import { PeerSetter } from '@/app/dto/PeersDTO';
++import { PeerSetting } from '@/app/peers/create/[peerType]/helpers/common';
++import InfoPopover from '@/components/InfoPopover';
++import { DerbyConfig } from '@/grpc_generated/peers';
++import { Label } from '@/lib/Label';
++import { RowWithTextField } from '@/lib/Layout';
++import { TextField } from '@/lib/TextField';
++import { handleFieldChange } from './common';
++
++interface DerbyProps {
++  settings: PeerSetting[];
++  setter: PeerSetter;
++  config: DerbyConfig;
++}
++
++export default function DerbyForm({ settings, setter, config }: DerbyProps) {
++  return settings.map((setting) => (
++    <RowWithTextField
++      key={setting.label}
++      label={
++        <Label>
++          {setting.label}
++          {!setting.optional && (
++            <Label colorName='lowContrast' colorSet='destructive'>
++              *
++            </Label>
++          )}
++        </Label>
++      }
++      action={
++        <>
++          <TextField
++            variant='simple'
++            type={setting.type ?? 'text'}
++            defaultValue={config[setting.field as keyof DerbyConfig] as string}
++            placeholder={setting.placeholder}
++            onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
++              handleFieldChange(e, setting, setter)
++            }
++          />
++          {setting.tips && <InfoPopover tips={setting.tips} />}
++        </>
++      }
++    />
++  ));
++}
+diff --git a/ui/components/PeerTypeComponent.tsx b/ui/components/PeerTypeComponent.tsx
+index 7c3734c..1f5b4d9 100644
+--- a/ui/components/PeerTypeComponent.tsx
++++ b/ui/components/PeerTypeComponent.tsx
+@@ -32,6 +32,8 @@ export function DBTypeToGoodText(ptype?: DBType) {
+       return 'Elasticsearch';
+     case DBType.MONGO:
+       return 'MongoDB';
++    case DBType.DERBY:
++      return 'Apache Derby';
+     case DBType.COCKROACHDB:
+       return 'CockroachDB';
+     default:
+diff --git a/ui/public/svgs/derby.svg b/ui/public/svgs/derby.svg
+new file mode 100644
+index 0000000..c1b8686
+--- /dev/null
++++ b/ui/public/svgs/derby.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><g fill="none" stroke="#3b6ea5" stroke-width="2.4"><ellipse cx="16" cy="8" rx="10" ry="4"/><path d="M6 8v16c0 2.2 4.5 4 10 4s10-1.800 10-4V8M6 16c0 2.200 4.500 4 10 4s10-1.800 10-4"/></g></svg>

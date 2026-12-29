@@ -1,0 +1,14 @@
+READY
+DONE committed=151 rolledback=20 savepointRollbacks=110 errors=26 {23505=1, 40XL1=25}
+CDC DIED
+01:00:28 snapshot: 1059 rows at 6:394336 in 4248 ms
+01:00:28 streaming from 6:24, skipping commits <= 6:394336, shadow records 1580
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 3898 out of bounds for length 3898
+	at cdc.Types.utf(Types.java:20)
+	at cdc.Types.decode(Types.java:15)
+	at cdc.Main.image(Main.java:89)
+	at cdc.Main.commit(Main.java:83)
+	at cdc.Main.stream(Main.java:71)
+	at cdc.Main.run(Main.java:24)
+	at cdc.Main.main(Main.java:12)
+./run-chaos.sh: line 1: 2924519 Killed                  java -Xmx1g -Dseed=$SEED -Dderby.stream.error.file=$RUN/app-derby.log -cp "$CP" cdc.App $PWD/$RUN/appdb $DP $SECS $THREADS < $RUN/in > $RUN/app.log 2>&1

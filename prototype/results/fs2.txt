@@ -1,0 +1,24 @@
+master version handshake
+master offers log from 1:40450
+t=2s app committed through row 27100
+t=4s app committed through row 27100
+t=6s app committed through row 27100
+t=8s app committed through row 27100
+t=10s app committed through row 27100
+t=12s app committed through row 27100
+   app at app//org.apache.derby.impl.store.replication.master.AsynchronousLogShipper.forceFlush(AsynchronousLogShipper.java:328)
+   app at app//org.apache.derby.impl.store.replication.master.MasterController.appendLog(MasterController.java:422)
+   app at app//org.apache.derby.impl.store.raw.log.LogAccessFile.writeToLog(LogAccessFile.java:784)
+   app at app//org.apache.derby.impl.store.raw.log.LogAccessFile.flushDirtyBuffers(LogAccessFile.java:530)
+   app at app//org.apache.derby.impl.store.raw.log.LogToFile.flush(LogToFile.java:4143)
+   app at app//org.apache.derby.impl.store.raw.log.LogToFile.flush(LogToFile.java:1838)
+   app at app//org.apache.derby.impl.store.raw.log.FileLogger.flush(FileLogger.java:585)
+   app at app//org.apache.derby.impl.store.raw.xact.Xact.prepareCommit(Xact.java:819)
+   app at app//org.apache.derby.impl.store.raw.xact.Xact.commit(Xact.java:907)
+   app at app//org.apache.derby.impl.store.raw.xact.Xact.commit(Xact.java:703)
+   app at app//org.apache.derby.impl.store.access.RAMTransaction.commit(RAMTransaction.java:1939)
+   app at app//org.apache.derby.impl.sql.conn.GenericLanguageConnectionContext.doCommit(GenericLanguageConnectionContext.java:1553)
+   app at app//org.apache.derby.impl.sql.conn.GenericLanguageConnectionContext.userCommit(GenericLanguageConnectionContext.java:1388)
+   app at app//org.apache.derby.impl.jdbc.TransactionResourceImpl.commit(TransactionResourceImpl.java:245)
+   app at app//org.apache.derby.impl.jdbc.EmbedConnection.commit(EmbedConnection.java:1921)
+   app at app//cdc.FakeSlave.main(FakeSlave.java:11)

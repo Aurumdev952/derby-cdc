@@ -1,0 +1,6 @@
+1 row/commit    | baseline           median    13697 row-ops/s  (min 13041, max 13900, n=7)
+1 row/commit    | log archive mode   median    13558 row-ops/s  (min 13344, max 14109, n=7)
+1 row/commit    | triggers           median    11222 row-ops/s  (min 10957, max 11700, n=7)
+100 rows/commit | baseline           median   213588 row-ops/s  (min 192099, max 226787, n=7)
+100 rows/commit | log archive mode   median   216715 row-ops/s  (min 191040, max 227537, n=7)
+100 rows/commit | triggers           median    63234 row-ops/s  (min 60981, max 64757, n=7)
