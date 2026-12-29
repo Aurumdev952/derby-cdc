@@ -9,12 +9,15 @@ Derby (unmodified) ── files ──> derbycdc agent ──> Postgres, ClickHo
                                                    └─> HTTP, one JSON object per line
 ```
 
+**[How it works, in six pictures (PDF)](docs/architecture.pdf)**
+
 | Folder | What it is |
 |---|---|
 | `dist/` | The agent for Linux x86-64 (static, no dependencies) and the Debezium plugin archive |
 | `agent/` | Agent source (Rust), installer, Dockerfile, example config, tests |
 | `debezium-connector-derby/` | Debezium connector source (Java 17, Debezium 3.8) |
 | `peerdb/derby-source.patch` | Derby as a source for PeerDB (Go and UI) |
+| `docs/architecture.pdf` | The architecture in diagrams |
 | `prototype/` | The first experiment, kept for its notes |
 
 ## Install
