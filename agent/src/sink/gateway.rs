@@ -4,6 +4,7 @@ use crate::journal::Op;
 use crate::schema::{cols, Img, Table};
 use crate::types::{json_str, Val};
 use anyhow::{anyhow, bail, Context, Result};
+use ring::hmac;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -24,7 +25,7 @@ pub struct Config {
     /// Permit plain http to a host other than this one. For trials only.
     #[serde(default)]
     pub allow_http: bool,
-    /// "SCHEMA.TABLE" = ["COLUMN", ...]: everything that may be sent.
+    /// "SCHEMA.TABLE" = ["COLUMN", "hash(COLUMN)", ...]: everything that may be sent.
     pub columns: BTreeMap<String, Vec<String>>,
 }
 
@@ -42,6 +43,7 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 
 pub struct Gateway {
     cfg: Config,
+    terms: HashMap<String, Arc<Terms>>,
     http: ureq::Agent,
     /// Tells the gateway when a second computer uses the same token.
     instance: String,
@@ -52,48 +54,94 @@ pub struct Gateway {
     spoke: Instant,
 }
 
-/// The agreed columns this version of the table has, in table order.
-fn agreed(want: &[String], t: &Table) -> Vec<usize> {
-    (0..t.columns.len()).filter(|i| (t.row_id && t.key.contains(i)) || want.contains(&t.columns[*i].name)).collect()
+/// Stands for a table of which nothing can be sent now.
+const NOTHING: &str = "[[],[]]";
+
+/// One entry of the agreement: `NAME`, or `hash(NAME)` to send a code in place of the value.
+struct Col {
+    name: String,
+    hashed: bool,
 }
-/// Changes exactly when rows sent earlier can no longer be combined with rows sent from now on.
-fn shape(want: &[String], t: &Table) -> Result<String> {
-    let c: Vec<_> = agreed(want, t).into_iter().map(|i| &t.columns[i]).collect();
-    let k: Vec<_> = t.key.iter().map(|i| &t.columns[*i].name).collect();
-    Ok(serde_json::to_string(&(c, k))?)
-}
-/// Postgres cannot store NUL inside JSON.
-fn put(v: Val, o: &mut String) {
-    match v {
-        Val::Str(s) if s.contains('\0') => json_str(&s.replace('\0', ""), o),
-        v => v.json(o),
-    }
-}
-fn key(t: &Table, img: &[u8]) -> Result<String> {
-    let c: Vec<_> = cols(img).collect();
-    let mut k = String::from("[");
-    for (n, i) in t.key.iter().enumerate() {
-        if n > 0 {
-            k.push(',');
+impl Col {
+    fn parse(s: &str) -> Col {
+        match s.strip_prefix("hash(").and_then(|s| s.strip_suffix(')')) {
+            Some(n) => Col { name: n.trim().to_owned(), hashed: true },
+            None => Col { name: s.to_owned(), hashed: false },
         }
-        put(t.columns[*i].ty.decode(c.get(*i).copied().flatten())?, &mut k);
     }
-    k.push(']');
-    Ok(k)
 }
-fn row(want: &[String], t: &Table, img: &[u8]) -> Result<String> {
-    let c: Vec<_> = cols(img).collect();
-    let mut o = String::from("{");
-    for i in agreed(want, t) {
-        if o.len() > 1 {
-            o.push(',');
-        }
-        json_str(&t.columns[i].name, &mut o);
-        o.push(':');
-        put(t.columns[i].ty.decode(c.get(i).copied().flatten()).with_context(|| format!("{}.{}", t.full(), t.columns[i].name))?, &mut o);
+
+/// What may be sent of one table.
+struct Terms {
+    cols: Vec<Col>,
+    /// The site's token. The centre keeps only its hash, so it cannot try out values to undo a code.
+    secret: Arc<hmac::Key>,
+}
+impl Terms {
+    fn col(&self, t: &Table, i: usize) -> Option<&Col> {
+        self.cols.iter().find(|c| c.name == t.columns[i].name)
     }
-    o.push('}');
-    Ok(o)
+    /// The agreed columns this version of the table has, in table order.
+    fn agreed(&self, t: &Table) -> Vec<usize> {
+        (0..t.columns.len()).filter(|i| (t.row_id && t.key.contains(i)) || self.col(t, *i).is_some()).collect()
+    }
+    /// The key identifies a row centrally, so it is sent with every change. That must be a decision, not a surprise.
+    fn blocked(&self, t: &Table) -> Option<String> {
+        let k = t.key.iter().find(|k| !t.row_id && self.col(t, **k).is_none())?;
+        Some(format!("{} is part of the primary key but not among the agreed columns; agree to send it, or hash({0}), or remove the table", t.columns[*k].name))
+    }
+    /// Changes exactly when rows sent earlier can no longer be combined with rows sent from now on.
+    fn shape(&self, t: &Table) -> Result<String> {
+        if self.blocked(t).is_some() {
+            return Ok(NOTHING.into());
+        }
+        let c: Vec<_> = self.agreed(t).into_iter().map(|i| &t.columns[i]).collect();
+        let k: Vec<_> = t.key.iter().map(|i| &t.columns[*i].name).collect();
+        Ok(serde_json::to_string(&(c, k))?)
+    }
+    fn put(&self, t: &Table, i: usize, v: Val, o: &mut String) {
+        match v {
+            Val::Null => o.push_str("null"),
+            v if self.col(t, i).is_some_and(|c| c.hashed) => {
+                // Equal values give equal codes in every table of the site, whatever their types, so joins still work.
+                let mut text = String::new();
+                v.json(&mut text);
+                let tag = hmac::sign(&self.secret, text.trim_matches('"').trim_end().as_bytes());
+                o.push('"');
+                tag.as_ref()[..16].iter().for_each(|b| write!(o, "{b:02x}").unwrap());
+                o.push('"');
+            }
+            // Postgres cannot store NUL inside JSON.
+            Val::Str(s) if s.contains('\0') => json_str(&s.replace('\0', ""), o),
+            v => v.json(o),
+        }
+    }
+    fn key(&self, t: &Table, img: &[u8]) -> Result<String> {
+        let c: Vec<_> = cols(img).collect();
+        let mut k = String::from("[");
+        for (n, i) in t.key.iter().enumerate() {
+            if n > 0 {
+                k.push(',');
+            }
+            self.put(t, *i, t.columns[*i].ty.decode(c.get(*i).copied().flatten())?, &mut k);
+        }
+        k.push(']');
+        Ok(k)
+    }
+    fn row(&self, t: &Table, img: &[u8]) -> Result<String> {
+        let c: Vec<_> = cols(img).collect();
+        let mut o = String::from("{");
+        for i in self.agreed(t) {
+            if o.len() > 1 {
+                o.push(',');
+            }
+            json_str(&t.columns[i].name, &mut o);
+            o.push(':');
+            self.put(t, i, t.columns[i].ty.decode(c.get(i).copied().flatten()).with_context(|| format!("{}.{}", t.full(), t.columns[i].name))?, &mut o);
+        }
+        o.push('}');
+        Ok(o)
+    }
 }
 
 impl Gateway {
@@ -115,7 +163,9 @@ impl Gateway {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
         // The system's proxy settings apply, as many sites reach the internet through one.
         let http = ureq::AgentBuilder::new().try_proxy_from_env(true).tls_config(Arc::new(tls)).timeout_connect(Duration::from_secs(15)).timeout(Duration::from_secs(120)).build();
-        Ok(Gateway { cfg, http, instance, pos: 0, shapes: HashMap::new(), snapshot: String::new(), buf: String::new(), spoke: Instant::now() })
+        let secret = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, cfg.token.as_bytes()));
+        let terms = cfg.columns.iter().map(|(t, c)| (t.clone(), Arc::new(Terms { cols: c.iter().map(|c| Col::parse(c)).collect(), secret: secret.clone() }))).collect();
+        Ok(Gateway { cfg, terms, http, instance, pos: 0, shapes: HashMap::new(), snapshot: String::new(), buf: String::new(), spoke: Instant::now() })
     }
     /// One request. Lost connections and a busy gateway are retried for `patience`.
     fn call(&mut self, method: &str, path: &str, body: &str, patience: Duration) -> Result<String> {
@@ -147,18 +197,18 @@ impl Gateway {
             wait = (wait * 2).min(Duration::from_secs(30));
         }
     }
-    fn want(&self, t: &Table) -> Vec<String> {
-        self.cfg.columns.get(&t.full()).cloned().unwrap_or_default()
+    fn terms(&self, t: &Table) -> Result<Arc<Terms>> {
+        self.terms.get(&t.full()).cloned().with_context(|| format!("{} is followed but not in the agreement", t.full()))
     }
+    /// A table that cannot be sent is reported and skipped, so that it does not hold up the others.
     fn announce(&mut self, t: &Table) -> Result<()> {
-        let want = self.want(t);
-        // The key identifies a row centrally, so it is sent with every change. That must be a decision, not a surprise.
-        if let Some(k) = t.key.iter().map(|k| &t.columns[*k].name).find(|k| !t.row_id && !want.contains(k)) {
-            bail!("{}.{k} is part of the primary key but not among the agreed columns; agree to send it, or remove the table", t.full());
+        let terms = self.terms(t)?;
+        let (shape, problem) = (terms.shape(t)?, terms.blocked(t));
+        if let Some(p) = &problem {
+            crate::log(&format!("sink gateway: skipping {}: {p}", t.full()));
         }
-        let s = shape(&want, t)?;
-        writeln!(self.buf, "{{\"table\":{},\"shape\":{}}}", serde_json::to_string(&t.full())?, serde_json::to_string(&s)?)?;
-        self.shapes.insert(t.full(), s);
+        writeln!(self.buf, "{}", serde_json::json!({"table": t.full(), "shape": shape, "problem": problem}))?;
+        self.shapes.insert(t.full(), shape);
         Ok(())
     }
     fn line(&mut self, t: &Table, op: &str, ts: u64, key: &str, row: Option<&str>) -> Result<()> {
@@ -202,7 +252,11 @@ impl Sink for Gateway {
         self.announce(t)
     }
     fn snapshot_row(&mut self, t: &Arc<Table>, _: u64, img: Img) -> Result<()> {
-        let (k, r) = (key(t, &img)?, row(&self.want(t), t, &img)?);
+        let terms = self.terms(t)?;
+        if terms.blocked(t).is_some() {
+            return Ok(());
+        }
+        let (k, r) = (terms.key(t, &img)?, terms.row(t, &img)?);
         self.line(t, "r", 0, &k, Some(&r))?;
         if self.buf.len() > PART { self.part() } else { Ok(()) }
     }
@@ -217,10 +271,11 @@ impl Sink for Gateway {
             let r = match c {
                 Change::Row(r) => r,
                 Change::Schema(t) => {
-                    let s = shape(&self.want(&t), &t)?;
+                    let s = self.terms(&t)?.shape(&t)?;
                     match self.shapes.get(&t.full()) {
                         None => self.announce(&t)?,
                         Some(old) if *old == s => {}
+                        Some(_) if s == NOTHING => self.announce(&t)?, // what was sent is kept
                         Some(_) => {
                             self.call("POST", "/v1/reset", "", Duration::ZERO)?;
                             bail!("the agreed columns of {} changed; sending a fresh copy", t.full());
@@ -230,13 +285,16 @@ impl Sink for Gateway {
                 }
                 Change::Drop(t) => {
                     // What was sent is kept. If the table comes back, this shape forces a fresh copy.
-                    writeln!(self.buf, "{{\"table\":{},\"shape\":\"[[],[]]\"}}", serde_json::to_string(&t.full())?)?;
-                    self.shapes.insert(t.full(), "[[],[]]".into());
+                    writeln!(self.buf, "{}", serde_json::json!({"table": t.full(), "shape": NOTHING}))?;
+                    self.shapes.insert(t.full(), NOTHING.into());
                     continue;
                 }
             };
-            let (t, want) = (r.table.clone(), self.want(&r.table));
-            let side = |i: &Option<Img>| i.as_ref().map(|i| Ok::<_, anyhow::Error>((key(&t, i)?, row(&want, &t, i)?))).transpose();
+            let (t, terms) = (r.table.clone(), self.terms(&r.table)?);
+            if terms.blocked(&t).is_some() {
+                continue;
+            }
+            let side = |i: &Option<Img>| i.as_ref().map(|i| Ok::<_, anyhow::Error>((terms.key(&t, i)?, terms.row(&t, i)?))).transpose();
             let (b, a) = (side(&r.before)?, side(&r.after)?);
             if a.is_some() && a == b {
                 continue; // only columns outside the agreement changed
@@ -266,5 +324,44 @@ impl Sink for Gateway {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Column;
+    use crate::types::Ty;
+    fn terms(c: &[&str]) -> Terms {
+        Terms { cols: c.iter().map(|c| Col::parse(c)).collect(), secret: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, b"token")) }
+    }
+    fn table() -> Table {
+        let c = |n: &str| Column { name: n.into(), ty: Ty::Varchar { length: 40 }, nullable: true };
+        Table { id: 1, schema: "APP".into(), name: "SALE".into(), columns: vec![c("KEY_INVOICE"), c("CLIENT")], key: vec![0], row_id: false }
+    }
+    #[test]
+    fn an_unlisted_key_blocks_only_until_it_is_agreed() {
+        let t = table();
+        assert!(terms(&["CLIENT"]).blocked(&t).unwrap().starts_with("KEY_INVOICE"));
+        assert_eq!(terms(&["CLIENT"]).shape(&t).unwrap(), NOTHING);
+        assert!(terms(&["KEY_INVOICE"]).blocked(&t).is_none());
+        assert!(terms(&["hash(KEY_INVOICE)"]).blocked(&t).is_none());
+    }
+    #[test]
+    fn codes_match_across_types_and_hide_the_value() {
+        let (t, w) = (table(), terms(&["hash(KEY_INVOICE)", "CLIENT"]));
+        let code = |v: Val| {
+            let mut o = String::new();
+            w.put(&t, 0, v, &mut o);
+            o
+        };
+        assert_eq!(code(Val::Str("77".into())), code(Val::Int(77)));
+        assert_eq!(code(Val::Str("77  ".into())), code(Val::Int(77)));
+        assert_ne!(code(Val::Int(77)), code(Val::Int(78)));
+        assert_eq!((code(Val::Int(77)).len(), code(Val::Null).as_str()), (34, "null"));
+        assert!(!code(Val::Str("INV-77".into())).contains("77\""));
+        let mut o = String::new();
+        w.put(&t, 1, Val::Str("x".into()), &mut o);
+        assert_eq!(o, "\"x\"");
     }
 }

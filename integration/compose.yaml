@@ -1,4 +1,5 @@
 # The central side for trials: Postgres and the gateway, reachable from this computer only.
+# With ClickHouse too: CLICKHOUSE_URL=http://clickhouse:8123 docker compose --profile clickhouse up -d --build
 name: warehouse-trial
 services:
   db:
@@ -11,7 +12,16 @@ services:
     restart: on-failure
     environment:
       DATABASE_URL: postgres://postgres:trial@db/postgres
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+      CLICKHOUSE_USER: pos_gateway
+      CLICKHOUSE_PASSWORD: change-me
       TLS_CERT: ${TLS_CERT:-}
       TLS_KEY: ${TLS_KEY:-}
     volumes: ["${CERTS:-./gateway}:/certs:ro"]
     ports: ["127.0.0.1:28443:8443"]
+  clickhouse: # stands in for an existing warehouse
+    image: clickhouse/clickhouse-server:25.8-alpine
+    profiles: [clickhouse]
+    environment: { CLICKHOUSE_PASSWORD: trial, CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1 }
+    volumes: ["./gateway/clickhouse.sql:/docker-entrypoint-initdb.d/pos.sql:ro"]
+    ports: ["127.0.0.1:28123:8123"]

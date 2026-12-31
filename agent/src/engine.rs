@@ -35,6 +35,9 @@ pub struct DerbyConfig {
     /// Delete Derby's archived log files once neither Derby nor the agent needs them.
     #[serde(default)]
     pub prune_archived_logs: bool,
+    /// Pause and give back the queue's disk space while less than this is free, so the database never runs out. 0: off.
+    #[serde(default)]
+    pub min_free_mb: u64,
 }
 fn all() -> Vec<String> {
     vec!["*".into()]
@@ -805,7 +808,7 @@ impl Commit<'_, '_> {
 
 /// Read-only look at a database for `derbycdc check`: definitions, row counts and sizes.
 pub fn inspect(db: &Db, wal: &WalDir, state: &Path) -> Result<(Vec<(Table, u64, u64)>, Vec<(String, String)>)> {
-    let cfg = DerbyConfig { path: db.path.clone(), state_dir: state.to_owned(), tables: vec!["*".into()], exclude: vec![], cache_mb: 64, max_journal_mb: 1, max_transaction_memory_mb: 64, prune_archived_logs: false };
+    let cfg = DerbyConfig { path: db.path.clone(), state_dir: state.to_owned(), tables: vec!["*".into()], exclude: vec![], cache_mb: 64, max_journal_mb: 1, max_transaction_memory_mb: 64, prune_archived_logs: false, min_free_mb: 0 };
     let (mut e, hub) = Engine::open(cfg)?;
     e.wal = wal.clone();
     e.full()?;

@@ -1,6 +1,6 @@
 """e2e.py <java 25 home> [work dir]: runs sample pharmacies against a real gateway and compares every agreed value with Derby.
 Start from this folder's parent after ./build.sh. Needs Docker, openssl, and a JAR of an old Derby release as OLD_DERBY for the format upgrade."""
-import json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, zipfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); JAVA = sys.argv[1]+'/bin/java'; W = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix='pos-'); JAR = HERE+'/build/sample-pos.jar'
 AGREED = {'APP.PRODUCT': 'ID NAME BARCODE', 'APP.SALE': 'ID SOLD_AT STATUS TOTAL', 'APP.SALE_ITEM': 'SALE_ID LINE_NO PRODUCT_ID QUANTITY BATCH_NO EXPIRY'}
 SMALL = ['-Dderby.storage.checkpointInterval=1000000', '-Dderby.storage.logSwitchInterval=100000'] # many log files, soon
@@ -8,8 +8,22 @@ results = []; lock = threading.Lock()
 def check(name, ok, detail=''):
     with lock: results.append(bool(ok)); print(('PASS  ' if ok else 'FAIL  ')+name+(f'  ({detail})' if detail else ''), flush=True)
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
-def compose(*a): return sh('docker', 'compose', *a, cwd=HERE, env={**os.environ, 'CERTS': W+'/certs', 'TLS_CERT': '/certs/s.pem', 'TLS_KEY': '/certs/s.key'})
+def compose(*a): return sh('docker', 'compose', *a, cwd=HERE, env={**os.environ, 'COMPOSE_PROFILES': 'clickhouse', 'CLICKHOUSE_URL': 'http://clickhouse:8123', 'CERTS': W+'/certs', 'TLS_CERT': '/certs/s.pem', 'TLS_KEY': '/certs/s.key'})
 def sql(q): return compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-qAt', '-c', q).strip()
+def ch(q, user='default', key='trial'):
+    r = urllib.request.Request('http://127.0.0.1:28123/', q.encode(), {'X-ClickHouse-User': user, 'X-ClickHouse-Key': key})
+    try: return urllib.request.urlopen(r, timeout=30).read().decode().strip()
+    except urllib.error.HTTPError as e: return 'ERR '+e.read().decode()[:300]
+    except OSError as e: return f'ERR {e}'
+def rows(text): return sorted((a, b, c, json.dumps(json.loads(d), sort_keys=True)) for a, b, c, d in map(json.loads, text.splitlines()))
+def same_clickhouse(name, secs=40):
+    pg = lambda: rows(sql('select json_build_array(site,tbl,key,data::text) from current_row'))
+    def equal(): r = ch('select site,tbl,key,data from pos.current_row format JSONCompactEachRow'); return not r.startswith('ERR') and rows(r) == pg()
+    ok = wait(equal, secs); check('clickhouse: '+name, ok, f'{len(pg())} rows equal' if ok else f"postgres {len(pg())}, clickhouse {ch('select count() from pos.current_row')}; "+compose('logs', '--tail', '8', 'gateway')); return ok
+def approve(text): return sh('docker', 'compose', 'run', '--rm', '-T', 'gateway', 'approve', cwd=HERE, input=text)
+LIST = open(HERE+'/sample-pos/src/main/resources/warehouse-tables.properties').read()
+def central_up():
+    certs(); compose('down', '-v'); compose('up', '-d', '--build'); wait(lambda: subprocess.run(['curl', '-sf', '--cacert', W+'/certs/ca.pem', 'https://localhost:28443/healthz']).returncode == 0, 60)
 def wait(f, secs=30):
     end = time.time()+secs
     while time.time() < end:
@@ -47,16 +61,17 @@ class Link:
             except OSError: pass
         s.open = []
 class Pos:
-    def __init__(s, site, port, template, release=1): s.site, s.port, s.release = site, port, release; s.dir = f'{W}/{site}'; s.db = s.dir+'/posdb'; s.link = Link(); os.makedirs(s.dir); shutil.copytree(template, s.db); s.token = compose('run', '--rm', '-T', 'gateway', 'enrol', site, 'Pharmacy '+site).strip().splitlines()[-1]; s.p = None
+    def __init__(s, site, port, template, release=1): s.site, s.port, s.release = site, port, release; s.dir = f'{W}/{site}'; s.db = s.dir+'/posdb'; s.link = Link(); os.makedirs(s.dir); shutil.copytree(template, s.db); s.token = compose('run', '--rm', '-T', 'gateway', 'enrol', site, 'Pharmacy '+site).strip().splitlines()[-1]; s.p = None; s.args = []; s.jar = JAR
     def start(s, sync=True):
         env = {**os.environ, **({'WAREHOUSE_URL': f'https://localhost:{s.link.port}', 'WAREHOUSE_TOKEN': s.token} if sync else {})}
-        s.p = subprocess.Popen([JAVA, '-Dderby.stream.error.file='+s.dir+'/derby.log', *SMALL, '-Dwarehouse.ca_file='+W+'/certs/ca.pem', '-jar', JAR, s.db, str(s.port), str(s.release)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(s.dir+'/pos.err', 'a'), text=True)
+        s.p = subprocess.Popen([JAVA, '-Dderby.stream.error.file='+s.dir+'/derby.log', *SMALL, '-Dwarehouse.ca_file='+W+'/certs/ca.pem', *s.args, '-jar', s.jar, s.db, str(s.port), str(s.release)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(s.dir+'/pos.err', 'a'), text=True)
         s.ready = s.p.stdout.readline().strip()
         while s.ready and not s.ready.startswith('READY'): s.ready = s.p.stdout.readline().strip()
         assert s.ready, open(s.dir+'/pos.err').read()[-3000:]
     def do(s, c):
         s.p.stdin.write(c+'\n'); s.p.stdin.flush(); r = s.p.stdout.readline().strip(); assert r.startswith('OK'), r; return r[3:]
-    def quit(s): s.p.stdin.write('quit\n'); s.p.stdin.flush(); s.p.wait(30)
+    def quit(s): s.p.poll() is None and s.stop()
+    def stop(s): s.p.stdin.write('quit\n'); s.p.stdin.flush(); s.p.wait(30)
     def kill(s): s.p.kill(); s.p.wait()
     def kill_agent(s): os.kill(s.agents()[0], 9)
     def agents(s): return [int(d) for d in os.listdir('/proc') if d.isdigit() and s.agent(d)]
@@ -113,17 +128,44 @@ def second(t, old):
         d = Pos('musanze-03', 21530, old); f = format_of(d.db); d.start(); check('musanze-03: Derby upgraded the old file format in place', format_of(d.db) == (10, 14) and f != (10, 14), f'{f[0]}.{f[1]} to 10.14'); d.do('sell 30'); d.same('database upgraded from an old format'); d.quit()
     else: check('format upgrade: skipped, OLD_DERBY is not set', False)
     return b
+WIDER = LIST+'\nAPP.CUSTOMER = hash(ID)\n'
+WIDER = re.sub(r'(?m)^(APP\.SALE\s*=.*)$', r'\1, hash(CUSTOMER_ID)', WIDER)
+def third(t):
+    "A pharmacy whose release asks for more than is approved, sends codes, and has a table it cannot send."
+    mine = re.sub(r'(?m)^APP\.SALE_ITEM\s*=.*$', 'APP.SALE_ITEM = SALE_ID, PRODUCT_ID, QUANTITY', WIDER); jar = W+'/third.jar'
+    with zipfile.ZipFile(JAR) as a, zipfile.ZipFile(jar, 'w', zipfile.ZIP_DEFLATED) as b: [b.writestr(i, mine if i.filename == 'warehouse-tables.properties' else a.read(i)) for i in a.infolist()]
+    c = Pos('rubavu-02', 21531, t); c.jar = jar; c.start(); status = lambda col: sql(f"select {col} from site_status where id='{c.site}'"); count = lambda tbl: int(sql(f"select count(*) from current_row where site='{c.site}' and tbl='APP.{tbl}'"))
+    check('rubavu-02: refused, because its list has columns that are not approved', wait(lambda: status('status') == 'refused') and count('SALE') == 0, status('refused'))
+    print('      '+approve(WIDER).strip().replace('\n', '; ')); check('rubavu-02: accepted once they are approved', wait(lambda: status('status') == 'live', 60), status('status'))
+    c.do('sell 20'); n = len([l for l in c.dump().splitlines() if l.startswith('APP.SALE\t')]); check('rubavu-02: one table that cannot be sent does not stop the others', wait(lambda: count('SALE') == n and count('CUSTOMER') == 50) and count('SALE_ITEM') == 0, sql(f"select tbl||': '||problem from skipped_table where site='{c.site}'"))
+    joined = sql(f"select count(*) from current_row s join current_row c on c.site=s.site and c.tbl='APP.CUSTOMER' and c.data->>'ID'=s.data->>'CUSTOMER_ID' where s.site='{c.site}' and s.tbl='APP.SALE'"); some = sql(f"select data->>'CUSTOMER_ID' from current_row where site='{c.site}' and tbl='APP.SALE' limit 1")
+    check('rubavu-02: codes hide the value and still join', joined == str(n) and re.fullmatch('[0-9a-f]{32}', some), some)
+    c.quit(); return c
+def full_disk(t):
+    c = Pos('nyanza-04', 21532, t); free = lambda: shutil.disk_usage(W).free >> 20; state = c.db+'.warehouse-sync/'; c.args = [f'-Dwarehouse.min_free_mb={free()-1500}']; c.start(); c.same('first copy'); c.link.cut(); c.do('sell 300'); time.sleep(1); held = sum(os.path.getsize(state+'journal/'+f) for f in os.listdir(state+'journal'))
+    big = W+'/big'; f = open(big, 'wb'); os.posix_fallocate(f.fileno(), 0, 2500 << 20); f.close(); left = lambda: [x for d in ('journal', 'wal') for x in os.listdir(state+d)]
+    ok = wait(lambda: 'paused: the disk has' in c.log() and not left(), 20); check('nyanza-04: with little disk space left, the agent gives its queue back and pauses', held > 0 and ok, f'{held//1024} KiB returned'); c.do('sell 200'); time.sleep(1); check('nyanza-04: the POS keeps selling meanwhile', not left() and len(c.central()) < len(c.truth()))
+    c.link.up = True; os.remove(big); c.same('catches up when there is space again', 60); c.quit(); return c
 def main():
-    certs(); compose('down', '-v'); compose('up', '-d'); t = template('template'); old = os.environ.get('OLD_DERBY') and old_template(); wait(lambda: subprocess.run(['curl', '-sf', '--cacert', W+'/certs/ca.pem', 'https://localhost:28443/healthz']).returncode == 0)
+    central_up(); t = template('template'); old = os.environ.get('OLD_DERBY') and old_template()
+    x = Pos('early-00', 21533, t); x.start(); check('early-00: nothing is accepted before a list is approved', wait(lambda: 'no list of columns is approved yet' in x.log())); x.quit(); approve(LIST)
     out = {}; errs = []
     def run(n, f, *a):
         try: out[n] = f(*a)
         except Exception as e: import traceback; errs.append(e); check(f'{n} group ended early', False, traceback.format_exc()[-1500:])
-    ts = [threading.Thread(target=run, args=x) for x in (('a', lambda: first(Pos('kigali-01', 21527, t))), ('b', second, t, old))]; [x.start() for x in ts]; [x.join() for x in ts]
+    ts = [threading.Thread(target=run, args=x) for x in (('a', lambda: first(Pos('kigali-01', 21527, t))), ('b', second, t, old), ('c', third, t), ('d', full_disk, t))]; [x.start() for x in ts]; [x.join() for x in ts]
     dump = compose('exec', '-T', 'db', 'pg_dump', '-U', 'postgres', '--clean', '--if-exists'); check('customer data is nowhere in the warehouse', 'PRIVATE' not in dump and 'Médicament' in dump, f'searched a {len(dump)//1024} KiB dump')
+    same_clickhouse('holds what every pharmacy has now'); check('clickhouse: customer data is not there either', ch("select count() from pos.history where data like '%PRIVATE%'") == '0' and int(ch('select count() from pos.history final')) == int(sql('select count(*) from history')), ch('select count() from pos.history final')+' versions')
+    check('clickhouse: the gateway can reach only its own database', 'ACCESS_DENIED' in ch('create table default.x(a Int8) engine=Memory', 'pos_gateway', 'change-me') and ch('select count() from pos.site', 'pos_gateway', 'change-me').isdigit())
     if b := out.get('b'):
-        b.do('sell 40'); b.same('before the warehouse is damaged'); subprocess.run(['docker', 'compose', 'exec', '-T', 'db', 'psql', '-U', 'postgres', '-q'], input=dump, text=True, cwd=HERE, capture_output=True, check=True); b.do('sell 1'); b.same('warehouse restored from its own older backup', 60)
-        for q in open(HERE+'/gateway/example-views.sql').read().split(';\n'): q.strip() and sql(q)
+        b.do('sell 40'); b.same('before the warehouse is damaged'); same_clickhouse('before that'); compose('stop', 'gateway'); subprocess.run(['docker', 'compose', 'exec', '-T', 'db', 'psql', '-U', 'postgres', '-q'], input=dump, text=True, cwd=HERE, capture_output=True, check=True); compose('start', 'gateway'); b.do('sell 1'); b.same('warehouse restored from its own older backup', 60)
+        same_clickhouse('corrects itself after Postgres was restored'); check('clickhouse: the gateway noticed the restore', 'was restored from a backup' in compose('logs', 'gateway'))
+        compose('stop', 'clickhouse'); b.do('sell 30'); b.same('pharmacies do not notice that ClickHouse is down'); compose('start', 'clickhouse'); same_clickhouse('catches up after being down', 120)
+        views = lambda f: [q.strip() for q in open(HERE+'/gateway/'+f).read().split(';\n') if q.strip()]
+        for q in views('example-views.sql'): sql(q)
+        for q in views('example-clickhouse-views.sql'): r = ch(q); assert not r, r
+        a, z = sql('select count(*), sum(quantity) from dispensed'), ch('select count(), sum(quantity) from pos.dispensed'); check('clickhouse: a report gives the same answer as in Postgres', [float(x) for x in a.split('|')] == [float(x) for x in z.split('\t')], z.replace('\t', ' lines, quantity '))
+        print('      '+ch('select id, status, rows, missing_columns, skipped_tables from pos.site order by id').replace('\n', '\n      '))
         n = sql('select count(*) from dispensed'); check('example views answer', int(n) > 0, n+' dispensed lines'); print(compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-c', 'select * from site_status order by id'))
     for p in out.values(): p.quit()
     if not errs and all(results) and 'KEEP' not in os.environ: compose('down', '-v'); shutil.rmtree(W)

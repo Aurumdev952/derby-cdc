@@ -10,6 +10,7 @@ cache_mb = 64
 max_transaction_memory_mb = 64             # larger open transactions are read again from the log at commit
 max_journal_mb = 4096                      # a consumer further behind than this is dropped and must copy again
 prune_archived_logs = false                # true: delete Derby's archived logs once Derby and the agent are done with them
+min_free_mb = 0                            # pause, and drop the waiting changes, while the disk has less than this free
 
 [server]                                   # for the Debezium connector, PeerDB and plain HTTP clients
 listen = "127.0.0.1:7432"
@@ -45,8 +46,8 @@ url = "https://gateway.example"
 token = "${GATEWAY_TOKEN}"
 # ca_file = "/etc/ssl/my-ca.pem"
 allow_http = false                         # true: permit plain http to another host, for trials only
-[sink.columns]                             # nothing else is sent; include every primary key column
-"APP.ORDERS" = ["ID", "TOTAL"]
+[sink.columns]                             # nothing else is sent. A table whose primary key is not listed is skipped
+"APP.ORDERS" = ["ID", "hash(INVOICE_NO)", "TOTAL"]   # hash(): send a code instead of the value
 
 # [[sink]]
 # type = "stdout"

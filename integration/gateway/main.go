@@ -37,12 +37,14 @@ type site struct {
 	id       string
 	pos      *int64
 	snapshot int64
-	contract json.RawMessage
+	contract list // what the site sends
+	approved list // what any site may send
 }
 
 type line struct {
 	Table string          `json:"table"`
 	Shape string          `json:"shape"`
+	Issue *string         `json:"problem"`
 	T     string          `json:"t"`
 	Op    string          `json:"op"`
 	Ts    int64           `json:"ts"`
@@ -78,10 +80,21 @@ func main() {
 	switch a := os.Args[1:]; {
 	case len(a) == 3 && a[0] == "enrol":
 		enrol(ctx, db, a[1], a[2])
+	case len(a) == 1 && a[0] == "approve":
+		list, err := readList(os.Stdin)
+		if err == nil {
+			err = approve(ctx, db, list)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
 	case len(a) == 0:
+		if u := os.Getenv("CLICKHOUSE_URL"); u != "" {
+			go newFeeder(db, u).run(ctx)
+		}
 		serve(db)
 	default:
-		log.Fatal("usage: gateway                      serve\n       gateway enrol <id> <name>    add a site, or replace its token; prints the token once")
+		log.Fatal("usage: gateway                      serve\n       gateway enrol <id> <name>    add a site, or replace its token; prints the token once\n       gateway approve < <file>     replace the approved list of columns with this warehouse-tables.properties")
 	}
 }
 
@@ -90,7 +103,7 @@ func enrol(ctx context.Context, db *pgxpool.Pool, id, name string) {
 	rand.Read(b)
 	token := hex.EncodeToString(b)
 	h := sha256.Sum256([]byte(token))
-	if _, err := db.Exec(ctx, "insert into site(id,name,token_hash) values($1,$2,$3) on conflict(id) do update set name=$2, token_hash=$3, instance=null", id, name, h[:]); err != nil {
+	if _, err := db.Exec(ctx, "insert into site(id,name,token_hash) values($1,$2,$3) on conflict(id) do update set name=$2, token_hash=$3, instance=null, pos=null", id, name, h[:]); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(token)
@@ -110,6 +123,11 @@ func serve(db *pgxpool.Pool) {
 			})
 			var no refusal
 			if errors.As(err, &no) {
+				if no.code == http.StatusForbidden { // the refused request left no trace, so note it here
+					if _, err := db.Exec(r.Context(), "update site set refused=$2, seen_at=now() where token_hash=$1", tokenHash(r), no.msg); err != nil {
+						log.Print(err)
+					}
+				}
 				http.Error(w, no.msg, no.code)
 			} else if err != nil {
 				log.Printf("%s: %v", r.URL.Path, err)
@@ -146,17 +164,30 @@ func serve(db *pgxpool.Pool) {
 	log.Fatal(srv.ListenAndServe()) // behind a proxy that ends TLS
 }
 
+func tokenHash(r *http.Request) []byte {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	h := sha256.Sum256([]byte(token))
+	return h[:]
+}
+
 // authenticate also locks the site's row, so one site's requests are handled one at a time.
 func authenticate(ctx context.Context, tx pgx.Tx, r *http.Request) (*site, error) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	h := sha256.Sum256([]byte(token))
 	var s site
+	var contract []byte
 	var instance *string
 	var recent *bool
-	err := tx.QueryRow(ctx, "select id,pos,snapshot,contract,instance,seen_at > now()-interval '5 minutes' from site where token_hash=$1 for update", h[:]).Scan(&s.id, &s.pos, &s.snapshot, &s.contract, &instance, &recent)
-	if !ok || errors.Is(err, pgx.ErrNoRows) {
+	err := tx.QueryRow(ctx, "select id,pos,snapshot,contract,instance,seen_at > now()-interval '5 minutes' from site where token_hash=$1 for update", tokenHash(r)).Scan(&s.id, &s.pos, &s.snapshot, &contract, &instance, &recent)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, refuse(401, "unknown site token")
 	} else if err != nil {
+		return nil, err
+	}
+	if contract != nil {
+		if err := json.Unmarshal(contract, &s.contract); err != nil {
+			return nil, err
+		}
+	}
+	if s.approved, err = approved(ctx, tx); err != nil {
 		return nil, err
 	}
 	me := r.Header.Get("X-Instance")
@@ -172,6 +203,11 @@ func authenticate(ctx context.Context, tx pgx.Tx, r *http.Request) (*site, error
 }
 
 func position(ctx context.Context, tx pgx.Tx, s *site, _ *http.Request) (any, error) {
+	if s.approved.permits(s.contract) != nil {
+		s.pos = nil // the site then proposes its list again, and is told what is wrong with it
+	} else if _, err := tx.Exec(ctx, "update site set refused=null where id=$1 and refused is not null", s.id); err != nil {
+		return nil, err
+	}
 	shapes := map[string]string{}
 	rows, err := tx.Query(ctx, "select tbl, shape from site_table where site=$1", s.id)
 	if err != nil {
@@ -191,14 +227,17 @@ func (s *site) copying(r *http.Request) error {
 
 func begin(ctx context.Context, tx pgx.Tx, s *site, r *http.Request) (any, error) {
 	b, err := io.ReadAll(body(r))
-	var c map[string][]string
+	var c list
 	if err != nil || json.Unmarshal(b, &c) != nil {
 		return nil, refuse(400, "the list of agreed columns is not valid")
+	}
+	if err := s.approved.permits(c); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, "delete from site_table where site=$1", s.id); err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, "update site set pos=null, snapshot=snapshot+1, contract=$2 where id=$1", s.id, b)
+	_, err = tx.Exec(ctx, "update site set pos=null, snapshot=snapshot+1, contract=$2, refused=null where id=$1", s.id, b)
 	return s.snapshot + 1, err
 }
 
@@ -252,6 +291,10 @@ func body(r *http.Request) io.Reader {
 }
 
 func store(ctx context.Context, tx pgx.Tx, s *site, r *http.Request) error {
+	if err := s.approved.permits(s.contract); err != nil {
+		return err
+	}
+	check := s.contract.checker()
 	d := json.NewDecoder(bufio.NewReaderSize(body(r), 1<<16))
 	b := &pgx.Batch{}
 	flush := func() error {
@@ -266,8 +309,11 @@ func store(ctx context.Context, tx pgx.Tx, s *site, r *http.Request) error {
 		} else if err != nil {
 			return refuse(400, "unreadable line: %v", err)
 		}
+		if err := check(&l); err != nil {
+			return err
+		}
 		if l.Table != "" {
-			b.Queue("insert into site_table(site,tbl,shape) values($1,$2,$3) on conflict(site,tbl) do update set shape=$3, changed_at=now()", s.id, l.Table, l.Shape)
+			b.Queue("insert into site_table(site,tbl,shape,problem) values($1,$2,$3,$4) on conflict(site,tbl) do update set shape=$3, problem=$4, changed_at=now()", s.id, l.Table, l.Shape, l.Issue)
 		} else {
 			var at *time.Time
 			if l.Ts > 0 {

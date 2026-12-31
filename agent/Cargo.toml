@@ -9,7 +9,7 @@ description = "Change data capture for Apache Derby: reads the database files di
 default = ["postgres", "clickhouse", "kafka", "gateway"]
 postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
 clickhouse = ["dep:ureq"]
-gateway = ["dep:ureq", "dep:flate2", "dep:rustls", "dep:webpki-roots"]
+gateway = ["dep:ureq", "dep:flate2", "dep:rustls", "dep:webpki-roots", "dep:ring"]
 kafka = ["dep:rskafka", "dep:tokio", "dep:chrono"]
 
 [dependencies]
@@ -25,6 +25,7 @@ postgres = { version = "0.19", optional = true }
 tokio-postgres-rustls = { version = "0.13", default-features = false, optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "0.26", optional = true }
+ring = { version = "0.17", optional = true }
 flate2 = { version = "1", optional = true }
 ureq = { version = "2", optional = true }
 rskafka = { version = "0.6", optional = true, default-features = false }
@@ -33,6 +34,7 @@ chrono = { version = "0.4", optional = true, default-features = false, features 
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

@@ -13,11 +13,12 @@ Derby (unmodified) ── files ──> derbycdc agent ──> Postgres, ClickHo
 
 | Folder | What it is |
 |---|---|
-| `dist/` | The agent for Linux and Windows x86-64 (no dependencies), the Debezium plugin archive, and the POS integration kit |
+| `dist/` | The agent for Linux and Windows, on Intel/AMD (`x86_64`) and ARM (`aarch64`), with no dependencies, the Debezium plugin archive, and the POS integration kit |
 | `integration/` | Collecting agreed columns from many sites, with the agent packed inside a Java application. [Start here](integration/README.md) |
 | `agent/` | Agent source (Rust), installer, Dockerfile, example config, tests |
 | `debezium-connector-derby/` | Debezium connector source (Java 17, Debezium 3.8) |
 | `peerdb/derby-source.patch` | Derby as a source for PeerDB (Go and UI) |
+| `docs/clickhouse-warehouse.pdf` | The same, delivered into an existing ClickHouse |
 | `docs/pos-integration.pdf` | Collecting from many pharmacies, in diagrams |
 | `docs/architecture.pdf` | The architecture in diagrams |
 | `prototype/` | The first experiment, kept for its notes |
@@ -136,10 +137,11 @@ Each suite compares every value with what Derby itself returns.
 - **PeerDB:** `agent/tests/peerdb_test.py`, into ClickHouse and Postgres, with the worker killed.
 - **Install:** `agent/tests/install_test.sh`.
 
-- **Windows:** `integration/test/windows.py`, on Windows Server 2022 with Derby 10.14.2 and Java 25. The other suites ran on Linux only.
-- **Many sites:** `integration/test/e2e.py`.
+- **Windows:** `integration/test/windows.py`, on Windows Server 2022 (Intel/AMD) and Windows 11 24H2 (ARM), with Derby 10.14.2 and Java 25. The other suites ran on Linux only.
+- **ARM:** on Linux, the unit tests, all types, edge cases, crashes and `e2e.py` with Derby 10.14.2. The Debezium, PeerDB and install suites ran on Intel/AMD only.
+- **Many sites:** `integration/test/e2e.py`, on Intel/AMD and ARM: approval, skipped tables, codes, a full disk, and delivery into one ClickHouse 25.8 server, also while ClickHouse or the gateway is down.
 
-Not tested: Windows 10 and 11, macOS and ARM; the systemd service on a live system (its unit file passes `systemd-analyze verify`); ClickHouse over HTTPS; databases larger than 1 million rows; PeerDB's Derby form in a browser (it type-checks, lints and builds).
+Not tested: Windows 10, Windows 11 on Intel/AMD, and macOS; the systemd service on a live system (its unit file passes `systemd-analyze verify`); ClickHouse over HTTPS; databases larger than 1 million rows; PeerDB's Derby form in a browser (it type-checks, lints and builds).
 
 ## Licence
 

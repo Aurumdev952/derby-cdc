@@ -11,6 +11,7 @@ mod record;
 mod schema;
 mod server;
 mod sink;
+mod space;
 mod store;
 mod sys;
 mod types;
@@ -90,6 +91,8 @@ fn run(path: &str, embedded: bool) -> Result<()> {
     if cfg.server.is_none() && cfg.sinks.is_empty() {
         bail!("nothing to do: configure [server], at least one [[sink]], or both");
     }
+    space::wait(&cfg.derby)?;
+    space::watch(&cfg.derby);
     let (engine, hub) = engine::Engine::open(cfg.derby)?;
     if let Some(s) = cfg.server {
         server::start(s, hub.clone())?;

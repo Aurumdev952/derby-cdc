@@ -81,6 +81,30 @@ pub fn sync_dir(d: &Path) -> Result<()> {
     if cfg!(unix) { File::open(d)?.sync_all() } else { Ok(()) }
 }
 
+/// Bytes this process may still write to the disk that holds `p`.
+#[cfg(unix)]
+pub fn free_space(p: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // their width differs between systems
+    Ok(s.f_bavail as u64 * s.f_frsize as u64)
+}
+#[cfg(windows)]
+pub fn free_space(p: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(free)
+}
+
 /// Replace `to`. On Windows a virus scanner can hold a file for a moment, which makes the rename fail.
 pub fn replace(from: &Path, to: &Path) -> Result<()> {
     let mut tries = 0;

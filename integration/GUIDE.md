@@ -19,7 +19,7 @@ The same design in diagrams is in `pos-integration.pdf`.
 
 ## What you add
 
-**1. The library.** Install it on the build machine, the same way as your other private JARs. It has no dependencies and needs Java 17 or later.
+**1. The library.** Install it on the build machine, the same way as your other private JARs. It has no dependencies and needs Java 17 or later, on 64-bit Windows or Linux. Intel/AMD and ARM both work; the library picks the right agent for the Java it runs in.
 
 ```
 mvn install:install-file -Dfile=warehouse-sync-0.1.0.jar -DgroupId=derbycdc -DartifactId=warehouse-sync -Dversion=0.1.0 -Dpackaging=jar
@@ -37,7 +37,11 @@ APP.SALE      = ID, SOLD_AT, STATUS, TOTAL
 APP.SALE_ITEM = SALE_ID, LINE_NO, PRODUCT_ID, QUANTITY, BATCH_NO, EXPIRY
 ```
 
-Write names exactly as Derby stores them, which is normally in capitals. Include every primary key column.
+Write names exactly as Derby stores them, which is normally in capitals.
+
+- **Include every primary key column.** A table whose key is not fully listed is skipped and reported to us. The other tables are not affected.
+- **`hash(COLUMN)` sends a code instead of the value**, for example `hash(KEY_INVOICE)`. Equal values give equal codes in all tables of one pharmacy, so rows can still be matched. The value itself stays in the pharmacy. The code still stands for one customer or invoice, so treat it as confidential.
+- **We approve the same list on our side.** The gateway refuses a pharmacy that asks to send anything else.
 
 **3. One line**, on the main computer only, after `LiquibaseRunner` has finished:
 
@@ -60,10 +64,11 @@ You need Java 25 and Docker. This runs our side on your computer. From the folde
 
 ```
 docker compose up -d --build
+docker compose run --rm -T gateway approve < sample-pos-source/src/main/resources/warehouse-tables.properties
 docker compose run --rm gateway enrol test-01 "Test pharmacy"
 ```
 
-The second command prints a token. Start the sample POS with it. The sample uses Derby 10.14.2 on port 1527, with invented tables:
+The second command approves the sample's list of columns. The third prints a token. Start the sample POS with it. The sample uses Derby 10.14.2 on port 1527, with invented tables:
 
 ```
 export WAREHOUSE_URL=http://localhost:28443 WAREHOUSE_TOKEN=<token>
@@ -76,7 +81,7 @@ On Windows, use `set` instead of `export`. When it prints `READY`, type `sell 5`
 docker compose exec db psql -U postgres -c "select tbl, data, received_at from current_row order by received_at desc limit 5"
 ```
 
-To try your own application, make the four changes, point it at a **copy** of a pharmacy database, and use the same two settings. Plain `http` is accepted only for `localhost`.
+To try your own application, make the four changes, approve your own list the same way, point it at a **copy** of a pharmacy database, and use the same two settings. Plain `http` is accepted only for `localhost`.
 
 If nothing arrives, read `agent.log` in the folder `<database>.warehouse-sync`, next to the database.
 
@@ -87,6 +92,7 @@ If nothing arrives, read `agent.log` in the folder `<database>.warehouse-sync`, 
 | First start | Existing rows of the agreed tables are copied, then changes follow. Selling continues meanwhile |
 | No internet | The POS is unaffected. Changes wait on disk and go out when the connection returns |
 | More than 1 GB of changes waiting | The waiting changes are dropped and the current rows are copied again |
+| Less than 1 GB free on the disk | The agent stops sending, deletes its waiting changes and pauses, so that Derby keeps the space. It copies the rows again when there is room |
 | POS closed, killed, or power lost | The agent stops with it and continues from the same point at the next start |
 | Internet or POS stops during the first copy | An outage of up to 30 minutes is waited out. After that, or if the POS closes, the first copy starts again |
 | Your release adds an agreed column | The table arrives with the new column. No action needed |
@@ -99,15 +105,15 @@ If nothing arrives, read `agent.log` in the folder `<database>.warehouse-sync`, 
 Please keep in mind:
 
 - **Do not delete `<database>.warehouse-sync`.** It holds the changes that are still to be sent. If it is lost, everything is copied again.
-- **It needs disk space**, roughly a few times the size of the agreed tables, plus up to 1 GB while offline.
+- **It needs disk space**, roughly a few times the size of the agreed tables, plus up to 1 GB while offline. In a test, 32 MB of tables needed about 90 MB. It never uses the last 1 GB of the disk; `-Dwarehouse.min_free_mb` changes that limit.
 - **Virus scanners** can block a program unpacked by another program. Windows Defender did not in our test. Before the wide rollout the agent should carry a code-signing certificate.
 - **Tell us before you rename or remove an agreed column**, so that reports do not lose it.
 
 ## What we need from you
 
 1. **Tables.** The structure of the tables for products, stock, sales and sale lines: column names, types and primary keys. No data. `java -cp "derby.jar;derbytools.jar" org.apache.derby.tools.dblook -d "jdbc:derby:<copy of a database>"` prints it.
-2. **Corrections.** When a sale is cancelled or returned, is the row changed, deleted, or is a new one added?
-3. **Windows.** Which versions run on the main computers, and are they 64-bit?
+2. **Corrections.** When a sale is cancelled or returned, is the row changed, deleted, or is a new one added? Are old sales archived or deleted, and how can we tell that from a cancelled sale?
+3. **Windows.** Which versions run on the main computers, and are they 64-bit? Are any of them ARM?
 4. **Derby's process.** Does the server run inside the POS process, or as a separate one that keeps running after the POS closes? Both work. In the second case, changes made while the POS is closed are sent at its next start.
 5. **Size.** How large is a typical and the largest database, and how many pharmacies are there?
 6. **Encryption.** Is the database created with `dataEncryption=true`? The agent cannot read those.

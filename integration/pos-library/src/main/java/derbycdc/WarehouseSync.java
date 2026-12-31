@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 public final class WarehouseSync {
     private static final System.Logger LOG = System.getLogger("warehouse-sync");
     private static final long MAX_LOG = 5 << 20;
+    private static final int DISK_LOW = 75;
     private static Thread keeper;
 
     private WarehouseSync() {}
@@ -60,7 +61,12 @@ public final class WarehouseSync {
             Process p = null;
             try {
                 p = launch(database, url, token);
-                LOG.log(System.Logger.Level.WARNING, "stopped with code " + p.waitFor() + "; see agent.log in " + stateDir(database));
+                int code = p.waitFor();
+                LOG.log(System.Logger.Level.WARNING, "stopped with code " + code + "; see agent.log in " + stateDir(database));
+                if (code == DISK_LOW) { // started again, it gives back its disk space and waits
+                    TimeUnit.SECONDS.sleep(1);
+                    continue;
+                }
             } catch (InterruptedException e) {
                 p.destroy();
                 return;
@@ -85,7 +91,8 @@ public final class WarehouseSync {
         Path dir = Files.createDirectories(stateDir(database));
         Path program = unpack(dir);
         Path config = dir.resolve("agent.toml");
-        Files.writeString(config, config(database, dir, url));
+        String text = config(database, dir, url);
+        if (!Files.exists(config) || !Files.readString(config).equals(text)) Files.writeString(config, text); // the disk may be full
         Path log = dir.resolve("agent.log");
         if (Files.exists(log) && Files.size(log) > MAX_LOG) Files.move(log, dir.resolve("agent.old.log"), StandardCopyOption.REPLACE_EXISTING);
         ProcessBuilder b = new ProcessBuilder(program.toString(), "embedded", config.toString());
@@ -95,12 +102,15 @@ public final class WarehouseSync {
     }
 
     private static Path unpack(Path dir) throws Exception {
-        boolean windows = System.getProperty("os.name").startsWith("Windows");
-        String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
-        if (!arch.equals("amd64") && !arch.equals("x86_64") || !windows && !System.getProperty("os.name").equals("Linux")) {
-            throw new IOException("no agent for " + System.getProperty("os.name") + " on " + arch);
-        }
-        String name = windows ? "derbycdc-windows-x86_64.exe" : "derbycdc-linux-x86_64";
+        String system = System.getProperty("os.name");
+        boolean windows = system.startsWith("Windows");
+        String arch = switch (System.getProperty("os.arch").toLowerCase(Locale.ROOT)) {
+            case "amd64", "x86_64" -> "x86_64";
+            case "aarch64", "arm64" -> "aarch64";
+            default -> null;
+        };
+        if (arch == null || !windows && !system.equals("Linux")) throw new IOException("no agent for " + system + " on " + System.getProperty("os.arch"));
+        String name = windows ? "derbycdc-windows-" + arch + ".exe" : "derbycdc-linux-" + arch;
         byte[] want;
         try (InputStream in = WarehouseSync.class.getResourceAsStream("/derbycdc/" + name)) {
             if (in == null) throw new IOException(name + " is missing from the JAR");
@@ -135,7 +145,7 @@ public final class WarehouseSync {
             columns.append("]\n");
         }
         return "# Written at each start. Change warehouse-tables.properties in the application instead.\n[derby]\npath = " + quote(database.toString())
-            + "\nstate_dir = " + quote(dir.toString()) + "\ntables = [" + tables + "]\ncache_mb = 16\nmax_transaction_memory_mb = 32\nmax_journal_mb = 1024\n\n[[sink]]\ntype = \"gateway\"\nurl = "
+            + "\nstate_dir = " + quote(dir.toString()) + "\ntables = [" + tables + "]\ncache_mb = 16\nmax_transaction_memory_mb = 32\nmax_journal_mb = 1024\nmin_free_mb = " + Integer.getInteger("warehouse.min_free_mb", 1024) + "\n\n[[sink]]\ntype = \"gateway\"\nurl = "
             + quote(url) + "\ntoken = \"${DERBYCDC_TOKEN}\"\n" + option("ca_file", System.getProperty("warehouse.ca_file")) + "\n[sink.columns]\n" + columns;
     }
 
