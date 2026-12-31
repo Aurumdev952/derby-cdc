@@ -112,7 +112,16 @@ impl Engine {
         let jdir = cfg.state_dir.join("journal");
         let (journal, jw) = Journal::open(&jdir, fresh)?;
         let status = Status { derby_path: cfg.path.display().to_string(), log_retention: retention, ..Default::default() };
-        let hub = Arc::new(Hub { store, journal, status: Mutex::new(status), slots: Slots::open(cfg.state_dir.join("slots.json"))? });
+        let named = cfg.state_dir.join("instance");
+        let instance = match std::fs::read_to_string(&named) {
+            Ok(s) if !s.is_empty() => s,
+            _ => {
+                let s = format!("{:x}-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(), std::process::id());
+                std::fs::write(&named, &s)?;
+                s
+            }
+        };
+        let hub = Arc::new(Hub { instance, store, journal, status: Mutex::new(status), slots: Slots::open(cfg.state_dir.join("slots.json"))? });
         let filter = Filter { include: cfg.tables.clone(), exclude: cfg.exclude.clone() };
         let e = Engine { cfg, filter, db, wal, hub: hub.clone(), jdir, jw, st, tables, cats, open: HashMap::new(), open_bytes: 0, _lock: lock };
         Ok((e, hub))

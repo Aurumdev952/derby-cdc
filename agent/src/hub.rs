@@ -46,6 +46,8 @@ pub struct Status {
 }
 
 pub struct Hub {
+    /// Names this state directory, so a destination can tell two computers apart.
+    pub instance: String,
     pub store: Store,
     pub journal: Journal,
     pub status: Mutex<Status>,
@@ -68,7 +70,7 @@ impl Slots {
     fn save(&self, m: &BTreeMap<String, u64>) -> Result<()> {
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec(m)?)?;
-        Ok(std::fs::rename(tmp, &self.path)?)
+        Ok(crate::sys::replace(&tmp, &self.path)?)
     }
     pub fn get(&self, n: &str) -> Option<u64> {
         self.m.lock().unwrap().get(n).copied()

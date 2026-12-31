@@ -39,5 +39,14 @@ replication = 3
 max_message_bytes = 1000000                # raise together with the topics' max.message.bytes for large LOBs
 truncate_oversized = false
 
+[[sink]]
+type = "gateway"                           # agreed columns only, over HTTPS, to integration/gateway
+url = "https://gateway.example"
+token = "${GATEWAY_TOKEN}"
+# ca_file = "/etc/ssl/my-ca.pem"
+allow_http = false                         # true: permit plain http to another host, for trials only
+[sink.columns]                             # nothing else is sent; include every primary key column
+"APP.ORDERS" = ["ID", "TOTAL"]
+
 # [[sink]]
 # type = "stdout"

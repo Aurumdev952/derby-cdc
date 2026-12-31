@@ -8,7 +8,7 @@ use crate::wal::*;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::sys::FileAt;
 use std::time::Duration;
 
 pub struct Image {

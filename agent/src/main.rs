@@ -12,6 +12,7 @@ mod schema;
 mod server;
 mod sink;
 mod store;
+mod sys;
 mod types;
 mod wal;
 
@@ -37,6 +38,7 @@ pub fn log(s: &str) {
 const USAGE: &str = "derbycdc - change data capture for Apache Derby
 
   derbycdc run <config.toml>       follow a database and serve or deliver its changes
+  derbycdc embedded <config.toml>  the same, but stop when standard input closes, so it never outlives its parent
   derbycdc check <database dir>    report whether a database can be followed, and its tables
   derbycdc log <log dir> [file:offset]   print Derby log records, for diagnosis
   derbycdc version";
@@ -44,7 +46,8 @@ const USAGE: &str = "derbycdc - change data capture for Apache Derby
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let r = match a.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
-        ["run", c] => run(c),
+        ["run", c] => run(c, false),
+        ["embedded", c] => run(c, true),
         ["check", d] => check(d),
         ["log", d] => print_log(d, None),
         ["log", d, from] => print_log(d, Some(from)),
@@ -63,7 +66,14 @@ fn main() {
     }
 }
 
-fn run(path: &str) -> Result<()> {
+fn run(path: &str, embedded: bool) -> Result<()> {
+    if embedded {
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            log("the parent process ended; stopping");
+            std::process::exit(0);
+        });
+    }
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
     // Secrets can stay out of the file: ${NAME} is replaced from the environment.
     let mut out = String::new();
@@ -88,7 +98,9 @@ fn run(path: &str) -> Result<()> {
         sink::start(s, hub.clone())?;
     }
     // State is consistent at every instant, so stopping is just exiting.
+    #[cfg(unix)]
     let mut sig = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT])?;
+    #[cfg(unix)]
     std::thread::spawn(move || {
         if sig.forever().next().is_some() {
             log("stopping");

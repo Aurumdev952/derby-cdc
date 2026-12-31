@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use crate::sys::FileAt;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -189,7 +189,7 @@ impl Writer {
             if self.end - self.at >= SEGMENT {
                 self.file.sync_data()?;
                 self.file = File::create(Journal::path(dir, self.end))?;
-                File::open(dir)?.sync_all()?;
+                crate::sys::sync_dir(dir)?;
                 self.at = self.end;
                 self.sealed.push(self.end);
             }

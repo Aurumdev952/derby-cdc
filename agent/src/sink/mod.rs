@@ -1,6 +1,8 @@
 //! Built-in destinations. A sink stores rows and a position; `drive` handles snapshots, resuming and retries.
 #[cfg(feature = "clickhouse")]
 mod clickhouse;
+#[cfg(feature = "gateway")]
+mod gateway;
 #[cfg(feature = "kafka")]
 mod kafka;
 #[cfg(feature = "postgres")]
@@ -22,6 +24,8 @@ pub enum SinkConfig {
     Clickhouse(clickhouse::Config),
     #[cfg(feature = "kafka")]
     Kafka(kafka::Config),
+    #[cfg(feature = "gateway")]
+    Gateway(gateway::Config),
     Stdout {
         #[serde(default)]
         tables: Vec<String>,
@@ -53,6 +57,10 @@ pub trait Sink {
     fn snapshot_end(&mut self, pos: u64) -> Result<()>;
     /// Apply whole source transactions ending at `pos`.
     fn apply(&mut self, changes: Vec<Change>, pos: u64) -> Result<()>;
+    /// Called about once a second while nothing changes.
+    fn idle(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub fn start(c: SinkConfig, hub: Arc<Hub>) -> Result<()> {
@@ -63,6 +71,8 @@ pub fn start(c: SinkConfig, hub: Arc<Hub>) -> Result<()> {
         SinkConfig::Clickhouse(c) => (c.name.clone().unwrap_or("clickhouse".into()), c.tables.clone()),
         #[cfg(feature = "kafka")]
         SinkConfig::Kafka(c) => (c.name.clone().unwrap_or("kafka".into()), c.tables.clone()),
+        #[cfg(feature = "gateway")]
+        SinkConfig::Gateway(c) => ("gateway".into(), c.columns.keys().cloned().collect()),
         SinkConfig::Stdout { tables } => ("stdout".into(), tables.clone()),
     };
     static NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
@@ -75,7 +85,7 @@ pub fn start(c: SinkConfig, hub: Arc<Hub>) -> Result<()> {
         let mut wait = 1;
         loop {
             let t = Instant::now();
-            let r = make(&c, &name).and_then(|mut s| drive(&hub, &slot, &tables, &mut *s));
+            let r = make(&c, &name, &hub).and_then(|mut s| drive(&hub, &slot, &tables, &mut *s));
             if t.elapsed() > Duration::from_secs(60) {
                 wait = 1;
             }
@@ -86,8 +96,8 @@ pub fn start(c: SinkConfig, hub: Arc<Hub>) -> Result<()> {
     });
     Ok(())
 }
-fn make(c: &SinkConfig, name: &str) -> Result<Box<dyn Sink>> {
-    let _ = name;
+fn make(c: &SinkConfig, name: &str, hub: &Hub) -> Result<Box<dyn Sink>> {
+    let _ = (name, hub);
     Ok(match c {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres(c) => Box::new(postgres::Pg::new(c.clone(), name)?),
@@ -95,6 +105,8 @@ fn make(c: &SinkConfig, name: &str) -> Result<Box<dyn Sink>> {
         SinkConfig::Clickhouse(c) => Box::new(clickhouse::Ch::new(c.clone())?),
         #[cfg(feature = "kafka")]
         SinkConfig::Kafka(c) => Box::new(kafka::Kafka::new(c.clone())?),
+        #[cfg(feature = "gateway")]
+        SinkConfig::Gateway(c) => Box::new(gateway::Gateway::new(c.clone(), hub.instance.clone())?),
         SinkConfig::Stdout { .. } => Box::new(Stdout(String::new(), Default::default())),
     })
 }
@@ -168,6 +180,7 @@ fn drive(hub: &Arc<Hub>, slot: &str, want: &[String], s: &mut dyn Sink) -> Resul
                     continue;
                 }
             }
+            Msg::Idle if ready.is_none() => s.idle()?,
             Msg::Idle => {}
         }
         if let Some(pos) = ready.take() {

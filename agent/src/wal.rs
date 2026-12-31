@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use crate::sys::{file_id, path_id, FileAt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -214,7 +214,7 @@ impl WalDir {
             let live = self.live.join(Self::name(*n));
             // Derby deletes and recreates a file it had only just started when it crashed; do not keep holding the dead one.
             if let Ok(old) = File::open(&to) {
-                if !Self::has_records(&old) && fs::metadata(&live).is_ok_and(|m| old.metadata().is_ok_and(|o| o.ino() != m.ino())) {
+                if !Self::has_records(&old) && path_id(&live).is_ok_and(|m| file_id(&old).is_ok_and(|o| o != m)) {
                     let _ = fs::remove_file(&to);
                 }
             }
@@ -396,8 +396,8 @@ impl Tail {
                 bail!(HistoryLost(format!("log{}.dat was overwritten", self.num)));
             }
         }
-        match fs::metadata(self.dir.live.join(WalDir::name(self.num))) {
-            Ok(m) if m.ino() != self.file.metadata()?.ino() => bail!(HistoryLost(format!("log{}.dat was replaced", self.num))),
+        match path_id(&self.dir.live.join(WalDir::name(self.num))) {
+            Ok(m) if m != file_id(&self.file)? => bail!(HistoryLost(format!("log{}.dat was replaced", self.num))),
             Err(_) if live.iter().next_back().is_some_and(|l| *l < self.num) => bail!(HistoryLost("the log moved backwards".into())),
             _ => Ok(()),
         }
@@ -406,8 +406,8 @@ impl Tail {
     pub fn same_history(dir: &WalDir, last: (Lsn, u32)) -> bool {
         let n = last.0 >> 32;
         if let Some(k) = &dir.keep {
-            if let (Ok(a), Ok(b)) = (fs::metadata(k.join(WalDir::name(n))), fs::metadata(dir.live.join(WalDir::name(n)))) {
-                if a.ino() != b.ino() {
+            if let (Ok(a), Ok(b)) = (path_id(&k.join(WalDir::name(n))), path_id(&dir.live.join(WalDir::name(n)))) {
+                if a != b {
                     return false;
                 }
             }
